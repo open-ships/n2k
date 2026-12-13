@@ -140,7 +140,7 @@ func TestCanceledRTSCTSJoinsAcceptedDataFrame(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	const number = 126720
-	result := c.WriteContext(ctx, &messageSnapshot{number: number, info: pgn.MessageInfo{TargetId: pgn.Target(42)}, payload: make([]byte, 224)})
+	result := c.WriteContext(ctx, &testWireMessage{pgn: number, info: pgn.MessageInfo{TargetId: pgn.Target(42)}, payload: make([]byte, 224)})
 	require.Eventually(t, func() bool { return len(framesWithPGN(bus.getWritten(), transport.PGNCM)) == 1 }, time.Second, time.Millisecond)
 	data := [8]byte{transport.ControlCTS, 1, 1, 0xff, 0xff, number & 255, (number >> 8) & 255, number >> 16}
 	bus.inbound <- can.Frame{ID: framer.BuildCANID(transport.PGNCM, 6, 42, c.Status().Address), Length: 8, Data: data}

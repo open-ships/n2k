@@ -431,7 +431,7 @@ func (s *ActisenseGatewaySession) Observations() iter.Seq2[Observation, error] {
 		subscription := s.observations.subscribe()
 		defer subscription.unsubscribe()
 		for observation := range subscription.ch {
-			if !yield(observation.Clone(), nil) {
+			if !yield(observation, nil) {
 				return
 			}
 		}
@@ -713,105 +713,4 @@ func (s *ActisenseGatewaySession) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closeErr
-}
-
-type actisenseDiagnosticHub struct {
-	mu          sync.Mutex
-	buffer      int
-	subscribers map[*actisenseDiagnosticSubscription]struct{}
-	backlog     []ActisenseDiagnostic
-	closed      bool
-	err         error
-}
-
-type actisenseDiagnosticSubscription struct {
-	hub  *actisenseDiagnosticHub
-	ch   chan ActisenseDiagnostic
-	once sync.Once
-	mu   sync.Mutex
-	err  error
-}
-
-func newActisenseDiagnosticHub(buffer int) *actisenseDiagnosticHub {
-	return &actisenseDiagnosticHub{buffer: buffer, subscribers: make(map[*actisenseDiagnosticSubscription]struct{})}
-}
-
-func (h *actisenseDiagnosticHub) publish(value actisense.Diagnostic) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return
-	}
-	if len(h.subscribers) == 0 {
-		if len(h.backlog) == h.buffer {
-			copy(h.backlog, h.backlog[1:])
-			h.backlog[len(h.backlog)-1] = value.Clone()
-		} else {
-			h.backlog = append(h.backlog, value.Clone())
-		}
-		return
-	}
-	for subscription := range h.subscribers {
-		select {
-		case subscription.ch <- value.Clone():
-		default:
-			subscription.failLocked(ErrObservationOverflow)
-			delete(h.subscribers, subscription)
-		}
-	}
-}
-
-func (h *actisenseDiagnosticHub) subscribe() *actisenseDiagnosticSubscription {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	subscription := &actisenseDiagnosticSubscription{hub: h, ch: make(chan ActisenseDiagnostic, h.buffer)}
-	for _, value := range h.backlog {
-		subscription.ch <- value
-	}
-	h.backlog = nil
-	if h.closed {
-		subscription.failLocked(h.err)
-		return subscription
-	}
-	h.subscribers[subscription] = struct{}{}
-	return subscription
-}
-
-func (h *actisenseDiagnosticHub) close(err error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return
-	}
-	h.closed, h.err = true, err
-	for subscription := range h.subscribers {
-		subscription.failLocked(err)
-		delete(h.subscribers, subscription)
-	}
-}
-
-func (h *actisenseDiagnosticHub) subscriberCount() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.subscribers)
-}
-
-func (s *actisenseDiagnosticSubscription) failLocked(err error) {
-	s.mu.Lock()
-	s.err = err
-	s.mu.Unlock()
-	s.once.Do(func() { close(s.ch) })
-}
-
-func (s *actisenseDiagnosticSubscription) unsubscribe() {
-	s.hub.mu.Lock()
-	delete(s.hub.subscribers, s)
-	s.once.Do(func() { close(s.ch) })
-	s.hub.mu.Unlock()
-}
-
-func (s *actisenseDiagnosticSubscription) terminalError() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.err
 }

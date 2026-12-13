@@ -1128,16 +1128,17 @@ func TestClient_Write_NonPGNMessageErrors(t *testing.T) {
 	}
 }
 
-type invalidPGNMessage struct {
-	info pgn.MessageInfo
-	pgn  uint32
+type testWireMessage struct {
+	payload []byte
+	info    pgn.MessageInfo
+	pgn     uint32
 }
 
-func (m *invalidPGNMessage) PGNNumber() uint32                { return m.pgn }
-func (m *invalidPGNMessage) MessageInfo() pgn.MessageInfo     { return m.info }
-func (m *invalidPGNMessage) SetMessageInfo(i pgn.MessageInfo) { m.info = i }
-func (m *invalidPGNMessage) DecodePayload([]uint8) error      { return nil }
-func (m *invalidPGNMessage) EncodePayload() ([]uint8, error)  { return []uint8{0}, nil }
+func (m *testWireMessage) PGNNumber() uint32                { return m.pgn }
+func (m *testWireMessage) MessageInfo() pgn.MessageInfo     { return m.info }
+func (m *testWireMessage) SetMessageInfo(i pgn.MessageInfo) { m.info = i }
+func (m *testWireMessage) DecodePayload([]uint8) error      { return nil }
+func (m *testWireMessage) EncodePayload() ([]uint8, error)  { return m.payload, nil }
 
 func TestClient_Write_RejectsNonCanonicalPGNs(t *testing.T) {
 	c, err := NewClient(context.Background(), Replay(nil))
@@ -1154,7 +1155,7 @@ func TestClient_Write_RejectsNonCanonicalPGNs(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := c.Write(&invalidPGNMessage{pgn: tc.pgn}).Wait()
+			err := c.Write(&testWireMessage{pgn: tc.pgn}).Wait()
 			require.Error(t, err)
 		})
 	}
@@ -1165,7 +1166,7 @@ func TestClient_Write_RejectsAddressedPDU2(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = c.Close() }()
 
-	msg := &invalidPGNMessage{
+	msg := &testWireMessage{
 		pgn:  127250,
 		info: pgn.MessageInfo{TargetId: pgn.Target(42)},
 	}
@@ -1254,4 +1255,15 @@ func TestClient_MessageWriterBusBypassesFraming(t *testing.T) {
 		rawPGN := (f.ID & 0x3FFFF00) >> 8
 		assert.NotEqual(t, uint32(126996), rawPGN, "fast PGN must not be fragmented into frames")
 	}
+}
+
+func TestSnapshotOwnsEncodedBytesAndHeader(t *testing.T) {
+	msg := &testWireMessage{pgn: 126720, info: pgn.MessageInfo{Priority: pgn.Priority(3), TargetId: pgn.Target(42)}, payload: []byte{1, 2}}
+	snapshot, err := snapshotMessage(msg)
+	require.NoError(t, err)
+	msg.pgn = 123
+	*msg.info.Priority = 7
+	*msg.info.TargetId = 0
+	msg.payload[0] = 0
+	require.Equal(t, messageSnapshot{number: 126720, priority: 3, destination: 42, payload: []byte{1, 2}}, snapshot)
 }

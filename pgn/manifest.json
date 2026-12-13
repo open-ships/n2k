@@ -41034,8 +41034,7 @@
           "decodeComplete": false,
           "encodeComplete": false,
           "codecLimitations": [
-            "source schema is incomplete",
-            "record lengths include a sub-record header absent from the source field layout"
+            "source schema is incomplete"
           ],
           "hardwareVerified": false,
           "missing": [
@@ -41191,6 +41190,7 @@
                 "name": "Length",
                 "bitLength": 8,
                 "bitOffset": 112,
+                "dynamicFieldLengthOverhead": 3,
                 "variableLength": false,
                 "fieldType": "DYNAMIC_FIELD_LENGTH",
                 "goType": "*uint64",
@@ -43765,8 +43765,7 @@
           "decodeComplete": false,
           "encodeComplete": false,
           "codecLimitations": [
-            "source schema is incomplete",
-            "record lengths include a sub-record header absent from the source field layout"
+            "source schema is incomplete"
           ],
           "hardwareVerified": false,
           "missing": [
@@ -43878,6 +43877,7 @@
                 "name": "Length",
                 "bitLength": 8,
                 "bitOffset": 56,
+                "dynamicFieldLengthOverhead": 3,
                 "variableLength": false,
                 "fieldType": "DYNAMIC_FIELD_LENGTH",
                 "goType": "*uint64",
@@ -44067,6 +44067,7 @@
                 "name": "Length",
                 "bitLength": 8,
                 "bitOffset": 56,
+                "dynamicFieldLengthOverhead": 3,
                 "variableLength": false,
                 "fieldType": "DYNAMIC_FIELD_LENGTH",
                 "goType": "*uint64",

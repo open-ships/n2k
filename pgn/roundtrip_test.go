@@ -351,7 +351,7 @@ func addExpectedLengthOverride(field *planField, overrides map[int]uint64) {
 	if field.refOrder != 0 {
 		overrides[field.refOrder] = length * 8
 	} else if field.dynLenOrder != 0 {
-		overrides[field.dynLenOrder] = length
+		overrides[field.dynLenOrder] = length + field.dynLenOverhead
 	}
 }
 

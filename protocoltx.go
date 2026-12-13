@@ -99,7 +99,6 @@ func (c *Client) writeProtocol(operation string, class protocolWriteClass, msg p
 func (c *Client) writeProtocolContext(ctx context.Context, operation string, class protocolWriteClass, msg pgn.Message) *WriteResult {
 	result := newWriteResult()
 	job := writeJob{
-		msg:           msg,
 		result:        result,
 		protocol:      true,
 		protocolClass: class,
@@ -127,7 +126,7 @@ func (c *Client) writeProtocolContext(ctx context.Context, operation string, cla
 		c.fail(fmt.Errorf("n2k: protocol transmission %s encoding: %w", operation, snapshotErr))
 		return result
 	}
-	job.msg = snapshot
+	job.snapshot = snapshot
 	c.mu.Lock()
 	if c.closed || c.terminalErr != nil || c.ctx.Err() != nil {
 		c.mu.Unlock()

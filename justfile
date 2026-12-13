@@ -1,7 +1,7 @@
 golangci_lint_version := "v2.12.0"
-golangci_installer_commit := "7761527a420afc542a699aa5069475785700c2b7"
-golangci_installer_sha256 := "edfa587f31bde70db161d1e5b783e086a1627d7e2f7c91de5f7cca79bcdf8631"
-secure_go_toolchain := "go1.26.11"
+golangci_installer_commit := "f838df1edb6265abbfa24f5cbb7381b21c735642"
+golangci_installer_sha256 := "1022ddb4d87ed252350ed03fc9677e250a4ae95cc6bcd4658c2a20a8a23d390f"
+secure_go_toolchain := "go1.26.12"
 govulncheck_version := "v1.5.0"
 gosec_version := "v2.27.1"
 
@@ -150,3 +150,16 @@ secure:
 # tidy go modules
 tidy:
     go mod tidy
+
+# measure typical read, decode, reassembly, delivery and write paths
+bench:
+    go test -run='^$' -bench=. -benchmem . ./pgn ./internal/adapter
+
+# compare a stripped, pure Go reader on a fixed target across hosts
+benchmark-size:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$tmp/reader" ./testdata/size
+    printf 'reader (linux/amd64, %s) %d bytes\n' "$(go env GOVERSION)" "$(wc -c < "$tmp/reader")"

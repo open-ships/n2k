@@ -45,13 +45,18 @@ func TestPassiveReceiverAssemblesBAMAndAddressed(t *testing.T) {
 	}
 }
 func TestPassiveReceiverIsolatesNetworksEpochsAndDestinations(t *testing.T) {
-	for _, kind := range []string{"network", "connection", "claim", "destination"} {
+	for _, kind := range []string{"adapter", "network", "connection", "claim", "destination"} {
 		t.Run(kind, func(t *testing.T) {
 			r := NewPassiveReceiver()
-			first := pgn.MessageInfo{NetworkID: "a", ConnectionEpoch: 1, ClaimEpoch: 1}
+			first := pgn.MessageInfo{NetworkID: "a", ConnectionEpoch: 1, ClaimEpoch: 1, Timestamp: time.Unix(1000, 0)}
 			second := first
+			// Independent captures may be hours apart. Traffic in one must
+			// neither complete nor expire a transfer in another.
+			second.Timestamp = first.Timestamp.Add(time.Hour)
 			dest := uint8(42)
 			switch kind {
+			case "adapter":
+				second.AdapterID = "second"
 			case "network":
 				second.NetworkID = "b"
 			case "connection":
@@ -60,6 +65,7 @@ func TestPassiveReceiverIsolatesNetworksEpochsAndDestinations(t *testing.T) {
 				second.ClaimEpoch = 2
 			case "destination":
 				dest = 43
+				second.Timestamp = first.Timestamp
 			}
 			a, b := passiveFrames(42), passiveFrames(dest)
 			_, _, err := r.Handle(a[0], first)

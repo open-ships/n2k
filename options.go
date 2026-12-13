@@ -13,6 +13,7 @@ import (
 type config struct {
 	sources           []source
 	filterExpr        string
+	compiledFilter    *filter
 	includeUnknown    bool
 	logger            *slog.Logger
 	sourceAddress     *uint8           // nil = auto mode
@@ -246,11 +247,7 @@ func YachtDevicesUDP(listenAddr string) Option {
 // Replay adds a source that replays the given CAN frames. Useful for testing.
 func Replay(frames []can.Frame) Option {
 	return optionFunc(func(c *config) {
-		observations := make([]raw.Observation, 0, len(frames))
-		for _, frame := range frames {
-			observations = append(observations, frameObservation(frame, "replay", "replay", raw.DirectionReceived))
-		}
-		c.sources = append(c.sources, &replaySource{observations: observations})
+		c.sources = append(c.sources, newFrameReplay(frames))
 	})
 }
 
@@ -271,6 +268,7 @@ func ReplayObservations(observations []Observation) Option {
 func Filter(expr string) Option {
 	return optionFunc(func(c *config) {
 		c.filterExpr = expr
+		c.compiledFilter = nil
 	})
 }
 

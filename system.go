@@ -43,6 +43,7 @@ func newSystemRouter(ctx context.Context, cfg config, devices *registry) (*syste
 	// no unknown-PGN passthrough.
 	sysCfg := cfg
 	sysCfg.filterExpr = ""
+	sysCfg.compiledFilter = nil
 	sysCfg.includeUnknown = false
 
 	ch := make(chan pgn.Message, 64)

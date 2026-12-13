@@ -1,54 +1,73 @@
 package n2k
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
 
+	"github.com/open-ships/n2k/internal/framer"
+	"github.com/open-ships/n2k/internal/transport"
 	"github.com/open-ships/n2k/pgn"
 )
 
-// messageSnapshot is an owned wire payload admitted to a write queue. Encoding
-// happens while the caller still owns its message, before Write returns.
+// A write job retains only the wire header and an owned encoded payload.
+// The source address comes from the client's validated claim at send time.
 type messageSnapshot struct {
-	info    pgn.MessageInfo
-	number  uint32
-	payload []byte
+	number                uint32
+	priority, destination uint8
+	payload               []byte
 }
 
-func snapshotMessage(msg pgn.Message) (snapshot *messageSnapshot, err error) {
+func snapshotMessage(msg pgn.Message) (snapshot messageSnapshot, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("n2k: panic encoding message: %v", r)
 		}
 	}()
 	if msg == nil {
-		return nil, errors.New("n2k: cannot write a nil message")
+		return snapshot, errors.New("n2k: cannot write a nil message")
 	}
 	value := reflect.ValueOf(msg)
 	if value.Kind() == reflect.Pointer && value.IsNil() {
-		return nil, fmt.Errorf("n2k: cannot write a nil %T", msg)
+		return snapshot, fmt.Errorf("n2k: cannot write a nil %T", msg)
 	}
 	typed, ok := msg.(pgn.PGN)
 	if !ok {
-		return nil, fmt.Errorf("n2k: %T does not implement pgn.PGN", msg)
+		return snapshot, fmt.Errorf("n2k: %T does not implement pgn.PGN", msg)
+	}
+	number := typed.PGNNumber()
+	if number > 0x3FFFF {
+		return snapshot, fmt.Errorf("n2k: PGN %d exceeds the 18-bit range", number)
+	}
+	if number&0x20000 != 0 {
+		return snapshot, fmt.Errorf("n2k: PGN %d sets the reserved CAN-ID bit", number)
+	}
+	pduFormat := uint8(number >> 8)
+	if pduFormat < 240 && number&0xff != 0 {
+		return snapshot, fmt.Errorf("n2k: PDU1 PGN %d must have a zero group-extension byte", number)
+	}
+	info := typed.MessageInfo()
+	priority, destination := uint8(6), uint8(framer.BroadcastAddr)
+	if info.Priority != nil {
+		priority = *info.Priority
+	}
+	if priority > 7 {
+		return snapshot, fmt.Errorf("n2k: priority %d is outside 0-7", priority)
+	}
+	if info.TargetId != nil {
+		destination = *info.TargetId
+	}
+	if destination != framer.BroadcastAddr && pduFormat >= 240 {
+		return snapshot, fmt.Errorf("n2k: PDU2 PGN %d cannot target address %d", number, destination)
 	}
 	payload, err := typed.EncodePayload()
 	if err != nil {
-		return nil, fmt.Errorf("n2k: encode PGN %d: %w", msg.PGNNumber(), err)
+		return snapshot, fmt.Errorf("n2k: encode PGN %d: %w", number, err)
 	}
-	if len(payload) > 1785 {
-		return nil, errors.New("n2k: payload exceeds 1785 bytes")
+	if len(payload) > transport.MaxPayloadBytes {
+		return snapshot, fmt.Errorf("n2k: payload exceeds %d bytes", transport.MaxPayloadBytes)
 	}
-	return &messageSnapshot{number: msg.PGNNumber(), info: typed.MessageInfo().Clone(), payload: append([]byte(nil), payload...)}, nil
-}
-
-func (m *messageSnapshot) PGNNumber() uint32                   { return m.number }
-func (m *messageSnapshot) MessageInfo() pgn.MessageInfo        { return m.info.Clone() }
-func (m *messageSnapshot) SetMessageInfo(info pgn.MessageInfo) { m.info = info.Clone() }
-func (m *messageSnapshot) EncodePayload() ([]byte, error) {
-	return append([]byte(nil), m.payload...), nil
-}
-func (m *messageSnapshot) DecodePayload([]byte) error {
-	return errors.New("n2k: write snapshots cannot decode")
+	// Custom encoders can return a slice backed by the caller's message.
+	return messageSnapshot{number: number, priority: priority, destination: destination, payload: bytes.Clone(payload)}, nil
 }

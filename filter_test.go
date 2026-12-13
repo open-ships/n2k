@@ -1,8 +1,10 @@
 package n2k
 
 import (
+	"sync"
 	"testing"
 
+	"github.com/brutella/can"
 	"github.com/open-ships/n2k/pgn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -211,4 +213,56 @@ func TestFilterDynamicBooleanRemainsSupported(t *testing.T) {
 	require.True(t, f.evalPostWithInfo(info, map[string]any{"Enabled": true}))
 	require.False(t, f.evalPostWithInfo(info, map[string]any{"Enabled": false}))
 	require.False(t, f.evalPostWithInfo(info, map[string]any{"Enabled": 1}))
+}
+
+func TestFilterMixedCaseAndVisibility(t *testing.T) {
+	info := pgn.MessageInfo{PGN: 127250}
+	fields := structToFilterMap(&pgn.VesselHeading{Info: info, Heading: new(uint64(123))})
+	for _, expr := range []string{
+		"msg.hEaDiNg == 123", "msg.HEADING == 123", "msg['heAdIng'] == 123",
+		"msg['HEA' + 'ding'] == 123", "has(msg.HEADing)", "'heAdIng' in msg",
+		"!has(msg.Deviation)", "!has(msg.INFO)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			f, err := compileFilter(expr)
+			require.NoError(t, err)
+			require.True(t, f.evalPostWithInfo(info, fields))
+		})
+	}
+	require.NotContains(t, fields, "Info")
+	require.NotContains(t, structToFilterMap(&pgn.BGKeyValueData{}), "Repeating1")
+}
+
+func TestClientReusesCompiledFilter(t *testing.T) {
+	c, err := NewClient(t.Context(), Replay(nil), Filter("msg.HEADING == 1"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
+	require.NotNil(t, c.cfg.compiledFilter)
+	for range 2 {
+		p, err := newReadPipeline(t.Context(), c.cfg, nil)
+		require.NoError(t, err)
+		require.Same(t, c.cfg.compiledFilter, p.filter)
+	}
+	live, _, _ := newCitizenClient(t, Filter("pgn == 127250"))
+	require.Same(t, live.cfg.compiledFilter, live.pipeline.filter)
+	require.Nil(t, live.system.pipeline.filter)
+}
+
+func TestConcurrentReplayFilter(t *testing.T) {
+	c, err := NewClient(t.Context(), Replay([]can.Frame{vesselHeadingFrame(t)}), Filter("pgn == 127250 && msg.hEaDiNg == 15708"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
+	var readers sync.WaitGroup
+	for range 16 {
+		readers.Go(func() {
+			s := c.Scanner()
+			defer func() { assert.NoError(t, s.Close()) }()
+			if assert.True(t, s.Next()) {
+				*s.Message().(*pgn.VesselHeading).Heading = 0
+			}
+			assert.False(t, s.Next())
+			assert.NoError(t, s.Err())
+		})
+	}
+	readers.Wait()
 }

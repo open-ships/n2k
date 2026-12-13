@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
@@ -9,10 +10,10 @@ import (
 
 func buildUnknownPGN(p *Packet) *pgn.UnknownPGN {
 	ret := &pgn.UnknownPGN{
-		Data:   p.Data,
+		Data:   bytes.Clone(p.Data),
+		Info:   p.Info.Clone(),
 		Reason: fmt.Errorf("%s", mergeErrorStrings(p.ParseErrors)),
 	}
-	ret.Info = p.Info
 
 	if pgn.IsProprietaryPGN(ret.Info.PGN) {
 		ret.ManufacturerCode, ret.IndustryCode, _ = pgn.GetProprietaryInfo(p.Data)

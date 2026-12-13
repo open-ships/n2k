@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/brutella/can"
 	"github.com/open-ships/n2k/internal/adapter"
@@ -98,4 +99,35 @@ type epochPacketCollector struct{ packets []decoder.Packet }
 
 func (c *epochPacketCollector) Decode(packet decoder.Packet) {
 	c.packets = append(c.packets, packet)
+}
+
+func TestReplaySeparatesCapturesAndExpiresFastPackets(t *testing.T) {
+	id := framer.BuildCANID(126998, 6, 0x42, 255)
+	frames := framer.FrameFastPacket(id, []byte{3, 1, 'a', 3, 1, 'b', 3, 1, 'c'}, 0)
+	stamp := time.Unix(123, 0)
+	first := Observation{Kind: ObservationFrame, Frame: &frames[0], NetworkID: "can0", AdapterID: "file:a", Timestamp: stamp}
+	last := first
+	last.Frame = &frames[1]
+	for _, test := range []struct {
+		name, adapter string
+		gap           time.Duration
+		want          int
+	}{
+		{"normal", "file:a", time.Millisecond, 1},
+		{"same interface on another adapter", "file:b", time.Millisecond, 0},
+		{"capture gap", "file:a", time.Hour, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			next := last
+			next.AdapterID = test.adapter
+			next.Timestamp = stamp.Add(test.gap)
+			var count int
+			for m, err := range Receive(t.Context(), ReplayObservations([]Observation{first, next})) {
+				require.NoError(t, err)
+				require.IsType(t, &pgn.ConfigurationInformation{}, m)
+				count++
+			}
+			require.Equal(t, test.want, count)
+		})
+	}
 }

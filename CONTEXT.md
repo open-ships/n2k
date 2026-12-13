@@ -107,8 +107,9 @@ explains the runtime design.
     follows an uncertain physical transmission.
     Client lifecycle rejection is local to that Client. Standalone multi-source
     readers and replay preserve independent/historical epochs; fast-packet keys
-    include network identity, both epochs, source, destination, PGN, direction,
-    and sequence. Passive ISO transport keys also include both epochs.
+    include adapter and network IDs, both epochs, source, destination, PGN,
+    direction and sequence. Passive ISO transport also keys by both IDs and
+    epochs. Both assemblers check elapsed capture time during fast replay.
     Passive TCP sources stamp a new epoch on each successful reconnect.
 17. Cancellation interrupts physical I/O, not merely its caller's wait. Close
     joins owned workers. Custom buses must interrupt I/O on Close; scheduled
@@ -119,11 +120,12 @@ explains the runtime design.
 
 - Public lifecycle (`NewClient` or `NewUnstartedClient` + `Start`) and writes: `client.go`, `network_session.go`,
   `message_snapshot.go`, `status.go`, `writeresult.go`
-- Read pipeline and fan-out: `pipeline.go`, `scanner.go`, `messagehub.go`,
-  `observation.go`, `observationhub.go`, `raw/`
+- Read pipeline and fan-out: `pipeline.go`, `scanner.go`, `filter.go`,
+  `observation.go`, `raw/`. The bounded hub in `hub.go` serves typed messages,
+  observations and Actisense diagnostics.
 - Protocol transmission policy: `protocoltx.go`, `transmission.go`, protocol writers
 - Connection epochs: `network_session.go`, `client.go`, `pipeline.go`,
-  `request.go`, `internal/gateway/tcpbus.go`, `registry.go`
+  `request.go`, `broadcast.go`, `internal/gateway/tcpbus.go`, `registry.go`
 - Hardware/network seams: `bus.go`, `source*.go`, `internal/canbus/`,
   `internal/gateway/`
 - Interruptible serial descriptor ownership: `internal/serialio/` (shared by

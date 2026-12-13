@@ -69,21 +69,10 @@ type Packet struct {
 	ParseErrors []error `json:"parseErrors"`
 }
 
-// NewPacket creates and returns a pointer to an initialized Packet from a MessageInfo and
-// raw data bytes. It validates the header and looks up whether the PGN uses
-// fast packets. The payload decoder selects the variant after assembly.
-//
-// Parameters:
-//   - info: MessageInfo containing PGN number, source, priority, destination, and timestamp.
-//   - data: Raw payload bytes from the CAN frame.
-//
-// Returns a *Packet. If the PGN is unknown (not in metadata), ParseErrors will contain
-// a "no data for pgn" error but the packet is still returned for downstream handling as
-// an UnknownPGN.
-func NewPacket(info pgn.MessageInfo, data []byte) *Packet {
-	p := Packet{}
-	p.Data = data
-	p.Info = info
+// NewPacket classifies a frame or assembled message. It borrows data from
+// the caller until the packet is passed to a consumer that retains it.
+func NewPacket(info pgn.MessageInfo, data []byte) Packet {
+	p := Packet{Info: info, Data: data}
 	if p.Valid() {
 		variants := pgn.PgnInfoLookup[p.Info.PGN]
 		if len(variants) == 0 {
@@ -98,7 +87,7 @@ func NewPacket(info pgn.MessageInfo, data []byte) *Packet {
 			}
 		}
 	}
-	return &p
+	return p
 }
 
 // Valid performs lightweight sanity checking on the packet's essential fields.

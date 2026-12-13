@@ -1,5 +1,36 @@
 ## Change Log for open-ships/n2k
 
+### v1.13.0 — 2026-12-13 — Smaller readers, faster replay and isolated network sessions
+
+- Static PGN metadata reduces linked binary size and startup allocations.
+  Decoding reuses the fresh variant instance, and fixed records skip temporary
+  lookup tables. Replay stores compact frame snapshots. Run `just bench` and
+  `just benchmark-size` to compare revisions.
+- Fast packets use one owned payload buffer. Short nonfinal frames and stale
+  continuations are discarded, including gaps in accelerated replay. Fast
+  packets and passive ISO transfers now require matching adapter and network
+  IDs. Set both consistently when building `ReplayObservations` inputs.
+- Navico records in PGNs 130822 and 130823 now account for their three-byte
+  record headers. `pgn.FieldDescriptor` and `pgn.SourceFieldDefinition` expose
+  `DynamicFieldLengthOverhead` in bytes. Unchanged captures retain their
+  original bytes. When authoring or editing, leave variant selectors nil or
+  supply the matching code and keep derived lengths and counts out of reserved
+  and unavailable values.
+- `Request` includes write queue time in its deadline. Periodic `Broadcast`
+  and `BroadcastPGN` providers receive a context that ends on disconnect or
+  address change. Honor cancellation during sensor reads. The schedule resumes
+  after the new claim settles. Writes validate their header before admission.
+- Typed messages, raw observations and Actisense diagnostics share bounded
+  delivery with independent subscriber copies. A diagnostic subscriber that
+  missed startup events receives the retained events followed by
+  `ErrObservationOverflow`.
+- CEL filters accept mixed-case field names and reuse compiled programs across
+  replay scanners. Use the metadata variables for header fields. `msg.Info`,
+  `msg.Repeating1` and `msg.Repeating2` are excluded from field lookups.
+- The module and CI use Go 1.26.12. Upgrade older toolchains before building.
+  Fresh `just setup` runs now verify the linter archive separately from its
+  software bill of materials.
+
 ### v1.12.0 — 2026-11-20 — H5000 settings and calibration tables, signed rudder readings
 
 - B&G H5000 owners can now read settings and calibration tables from PGN

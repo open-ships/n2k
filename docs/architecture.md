@@ -35,8 +35,11 @@ advisory queues preserve admission and priority. It also owns fixed discovery
 and rejoin workers, up to 64 scheduled providers, and live typed and observation
 subscriptions. `Receive`, `Scanner`, and `Observations` subscriptions are
 independent.
-When one subscriber exceeds its configured buffer, only that subscriber ends
-with `ErrReceiveOverflow`.
+The shared hub in `hub.go` closes only the slow subscriber. Typed readers get
+`ErrReceiveOverflow`. Observation and diagnostic readers get
+`ErrObservationOverflow`. When there are no subscribers, a bounded ring
+retains the newest entries. The next subscriber receives them in order and
+gets the corresponding overflow error if the ring overwrote older entries.
 Each subscriber receives its own deep message clone, including pointer fields,
 repeating fields, diagnostics, and retained wire bookkeeping. Registry ingress
 and snapshots use the same generated clone implementation. The system decoder
@@ -50,12 +53,15 @@ I/O. `Client.Scanner` registers synchronously, allowing consumption during
 construction and `Start` for compatibility. One startup mutex serializes attempts
 and lets `Close` join startup after canceling and closing physical I/O. Startup
 failures use the same terminal-error and shutdown paths as runtime failures.
-Replay clients are immediately ready and need no bus startup.
+Replay clients are immediately ready and need no bus startup. `Replay` owns
+a frame and timestamp per input and constructs observations on demand. Client
+scanners reuse the validated CEL program. The system router always runs
+without a user filter.
 
 Standalone `Receive` and `NewScanner` own their read sources and one pipeline.
 `internal/transport/passive.go` reconstructs ISO BAM and addressed transfers
-before metadata filtering. Its 512-session table is keyed by network (falling
-back to adapter), connection and claim epochs, source, and destination. It
+before metadata filtering. Its 512-session table is keyed by adapter, network,
+connection and claim epochs, source, and destination. It
 requires an announcement and ordered DT frames, owns at most 1785 payload bytes
 per session, and expires incomplete sessions after 1250 ms inactivity or an
 absolute 30 seconds. Capture timestamps also expire inactive sessions during
@@ -114,9 +120,11 @@ Application writes wait through a fresh contention window after the move.
 
 ## Write selection
 
-`Client.Write` encodes and owns a snapshot before returning. Bounded FIFO
-admission captures both connection and claim epochs. `WriteContext` also binds
-the job to caller cancellation. Framing chooses:
+`Client.Write` validates the PGN, priority and destination and copies the
+encoded payload before queueing. Workers use these scalar header values and
+owned bytes directly. Admission captures both connection and claim epochs.
+`WriteContext` also binds the job to caller cancellation. The payload and PGN
+determine the wire format.
 
 | Payload and PGN | Wire mechanism |
 |---|---|
@@ -176,15 +184,21 @@ address change advances the claim epoch. Disconnect/claim changes immediately
 cancel pending requests and queued/in-progress writes, clear partial fast
 packets and ISO sessions, and reject queued system messages from older epochs.
 Requests are capped at 64 and match the concrete PGN variant, source,
-destination, and both epochs before buffering a reply.
+destination, and both epochs before buffering a reply. Their deadlines
+include time queued behind other writes. Periodic providers and their writes
+share the same epoch. A disconnect or address change cancels the provider
+and pauses the schedule until the next successful claim.
 Application admission fails with `ErrNotReady` until the current gate opens.
 Historical user observations retain their epochs for diagnostics.
 
 The stale-epoch gate belongs to a live Client, not to every read pipeline.
 Standalone scanners and replay may combine independent networks or historical
 connection epochs in any order. Their bounded fast-packet table includes the
-network, both epochs, source, destination, direction, PGN, and sequence in
-each key. Concurrent addressed transfers can reuse the same sequence ID.
+adapter, network, both epochs, source, destination, direction, PGN and sequence
+in each key. Frame zero allocates one exact-size payload. A bit mask tracks
+the missing continuations, which may arrive in any order. Each fragment must
+cover its declared share, with padding allowed only on the last frame.
+Two seconds of inactivity on the capture or host clock expires an assembly.
 
 An Actisense capture assigns its connection number at physical open, including
 records that arrive during the handshake. The raw Client receives frames
@@ -228,7 +242,13 @@ and live traffic. Dispatch constructs a message after its selectors match.
 Bit counts on binary fields retain their sub-byte widths, and STRING_LAU
 decoding reads the encoding control before interpreting the data. The runtime
 and code generator share the three GNSS 64-bit unavailable values omitted by
-the pinned field definitions.
+the pinned field definitions. Dynamic lengths include any header bytes named
+by `DynamicFieldLengthOverhead`. Derived counts and lengths must represent
+ordinary values and explicit selectors must match the chosen variant.
+
+Schema scalars live in static shared storage. Callers must treat descriptors
+and nested pointers as read-only. Codec plans cache field dependencies so
+records without references need no per-record maps.
 
 Decode uses a fresh value and commits only on success; malformed input cannot
 leave partially updated fields or stale variable-length content. Raw

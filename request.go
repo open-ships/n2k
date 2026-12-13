@@ -80,7 +80,12 @@ func Request[T pgn.Message](ctx context.Context, c *Client, target uint8) (T, er
 		Info: pgn.MessageInfo{TargetId: pgn.Target(target)},
 		Pgn:  &requested,
 	}
-	if err := c.WriteContext(requestCtx, req).Wait(); err != nil {
+	// The response deadline includes queue time. Cancel the operation as
+	// well as the wait, even when the writer is busy with a long transfer.
+	if err := c.WriteContext(requestCtx, req).WaitContext(requestCtx); err != nil {
+		if err == requestCtx.Err() {
+			err = context.Cause(requestCtx)
+		}
 		return zero, fmt.Errorf("n2k: sending ISO request for PGN %d: %w", pgnNum, err)
 	}
 

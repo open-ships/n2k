@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -25,7 +24,8 @@ var (
 // result. Prefer BroadcastPGN when peers need immediate group-function lookup.
 // A nil result skips a periodic tick. Scheduling an existing PGN replaces it.
 //
-// The provider runs synchronously on its schedule's owned worker. It must
+// The provider runs synchronously on the schedule's worker while the client
+// is ready. Disconnects and address changes cancel its context. It must
 // return promptly when ctx ends and must not call its own stop function or
 // Client.Close; those operations wait for the provider to finish. Stop is
 // idempotent, cancels the provider, and waits for the worker to exit.
@@ -66,13 +66,7 @@ func (c *Client) newBroadcast(pgnNum uint32, known bool, interval time.Duration,
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	b := &broadcaster{
-		ctx: ctx, cancel: cancel, write: c.WriteContext,
-		bindRequest: c.stampProtocolContext,
-		protocolWrite: func(ctx context.Context, msg pgn.Message) *WriteResult {
-			return c.writeProtocolContext(ctx, "group-function scheduled PGN response", protocolRequired, msg)
-		},
-		provide: provide, log: c.log, onError: c.fail,
-		onPGNKnown: c.registerBroadcaster, onStop: c.unregisterBroadcaster,
+		client: c, ctx: ctx, cancel: cancel, provide: provide,
 		interval: interval, defaultInterval: interval,
 		changed: make(chan struct{}, 1), requests: make(chan broadcastRequest, 1),
 		done: make(chan struct{}), pgn: pgnNum, known: known,
@@ -90,7 +84,7 @@ func (c *Client) newBroadcast(pgnNum uint32, known bool, interval time.Duration,
 		previous = c.broadcasters[pgnNum]
 		c.broadcasters[pgnNum] = b
 	}
-	go b.run(c.addrReady)
+	go b.run()
 	c.bMu.Unlock()
 	c.mu.Unlock()
 	if previous != nil {
@@ -161,16 +155,10 @@ func (c *Client) stopBroadcasters() {
 }
 
 type broadcaster struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	write         func(context.Context, pgn.Message) *WriteResult
-	protocolWrite func(context.Context, pgn.Message) *WriteResult
-	bindRequest   func(context.Context) (context.Context, func())
-	provide       func(context.Context) pgn.Message
-	log           *slog.Logger
-	onError       func(error)
-	onPGNKnown    func(*broadcaster)
-	onStop        func(*broadcaster)
+	client  *Client
+	ctx     context.Context
+	cancel  context.CancelFunc
+	provide func(context.Context) pgn.Message
 
 	mu              sync.Mutex
 	pgn             uint32
@@ -190,21 +178,29 @@ type broadcastRequest struct {
 	stop func()
 }
 
-func (b *broadcaster) run(ready <-chan struct{}) {
+func (b *broadcaster) run() {
 	defer close(b.done)
 	defer b.cancel()
 	defer b.drainRequests()
-	defer func() {
-		if b.onStop != nil {
-			b.onStop(b)
+	defer b.client.unregisterBroadcaster(b)
+	for b.ctx.Err() == nil {
+		epoch, ready := b.client.scheduledReadiness()
+		if ready != nil {
+			select {
+			case <-ready:
+			case <-epoch.Done():
+			case <-b.ctx.Done():
+				return
+			}
+			continue
 		}
-	}()
-	select {
-	case <-ready:
-	case <-b.ctx.Done():
-		return
+		b.runEpoch(epoch)
 	}
+}
 
+// Restart the cadence when the new address has settled. An epoch change
+// interrupts a long timer just as it interrupts an active provider.
+func (b *broadcaster) runEpoch(epoch context.Context) {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	var ticks <-chan time.Time
@@ -219,11 +215,13 @@ func (b *broadcaster) run(ready <-chan struct{}) {
 			ticks = timer.C
 		}
 	}
+	// An interval changed while parked is already reflected by reset.
+	select {
+	case <-b.changed:
+	default:
+	}
 	reset(true)
-	for {
-		if b.ctx.Err() != nil {
-			return
-		}
+	for b.ctx.Err() == nil && epoch.Err() == nil {
 		// A required response takes the next provider slot before a due tick.
 		select {
 		case request := <-b.requests:
@@ -236,6 +234,8 @@ func (b *broadcaster) run(ready <-chan struct{}) {
 		select {
 		case <-b.ctx.Done():
 			return
+		case <-epoch.Done():
+			return
 		case request := <-b.requests:
 			if !b.sendRequested(request) {
 				return
@@ -243,7 +243,7 @@ func (b *broadcaster) run(ready <-chan struct{}) {
 		case <-b.changed:
 			reset(true)
 		case <-ticks:
-			if !b.sendNow(b.ctx, false) {
+			if !b.sendPeriodic(epoch) {
 				return
 			}
 			reset(false)
@@ -251,11 +251,26 @@ func (b *broadcaster) run(ready <-chan struct{}) {
 	}
 }
 
+// Bind the provider and subsequent write to the same ready epoch. A slow
+// provider cannot revive its result by returning after a reconnect.
+func (b *broadcaster) sendPeriodic(epoch context.Context) bool {
+	c := b.client
+	c.mu.Lock()
+	if epoch.Err() != nil || c.readyErrorLocked() != nil {
+		c.mu.Unlock()
+		return false
+	}
+	ctx, stop := c.writeContextLocked(b.ctx, false)
+	c.mu.Unlock()
+	defer stop()
+	return b.sendNow(ctx, false)
+}
+
 func (b *broadcaster) message(ctx context.Context) (msg pgn.Message, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("provider panic: %v", recovered)
-			b.log.Error("recovered panic in broadcast provider", "panic", recovered, "stack", string(debug.Stack()))
+			b.client.log.Error("recovered panic in broadcast provider", "panic", recovered, "stack", string(debug.Stack()))
 		}
 	}()
 	return b.provide(ctx), nil
@@ -299,17 +314,19 @@ func (b *broadcaster) sendNow(ctx context.Context, required bool) bool {
 	if !learned && msg.PGNNumber() != b.pgnNumber() {
 		return b.report(fmt.Errorf("broadcast provider returned PGN %d, expected %d", msg.PGNNumber(), b.pgnNumber()), required)
 	}
-	if learned && b.onPGNKnown != nil {
-		b.onPGNKnown(b)
+	if learned {
+		b.client.registerBroadcaster(b)
 	}
 	if b.ctx.Err() != nil {
 		return false
 	}
-	write := b.write
+	var result *WriteResult
 	if required {
-		write = b.protocolWrite
+		result = b.client.writeProtocolContext(ctx, "group-function scheduled PGN response", protocolRequired, msg)
+	} else {
+		result = b.client.WriteContext(ctx, msg)
 	}
-	if err := write(ctx, msg).WaitContext(ctx); err != nil && ctx.Err() == nil && b.ctx.Err() == nil {
+	if err := result.WaitContext(ctx); err != nil && ctx.Err() == nil && b.ctx.Err() == nil {
 		return b.report(err, required)
 	}
 	return b.ctx.Err() == nil
@@ -320,12 +337,10 @@ func (b *broadcaster) report(err error, required bool) bool {
 		return b.ctx.Err() == nil
 	}
 	if required {
-		if b.onError != nil {
-			b.onError(fmt.Errorf("n2k: required broadcast response failed: %w", err))
-		}
+		b.client.fail(fmt.Errorf("n2k: required broadcast response failed: %w", err))
 		return false
 	}
-	b.log.Warn("scheduled broadcast failed", "pgn", b.pgnNumber(), "error", err)
+	b.client.log.Warn("scheduled broadcast failed", "pgn", b.pgnNumber(), "error", err)
 	return true
 }
 
@@ -340,7 +355,7 @@ func (b *broadcaster) trigger(ctx context.Context) error {
 	}
 	requestCtx, cancel := context.WithCancelCause(ctx)
 	stopSchedule := context.AfterFunc(b.ctx, func() { cancel(context.Cause(b.ctx)) })
-	requestCtx, stopEpoch := b.bindRequest(requestCtx)
+	requestCtx, stopEpoch := b.client.stampProtocolContext(requestCtx)
 	request := broadcastRequest{ctx: requestCtx, stop: func() {
 		stopEpoch()
 		stopSchedule()

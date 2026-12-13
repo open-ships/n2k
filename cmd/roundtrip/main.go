@@ -318,13 +318,15 @@ func main() {
 		if line == "" {
 			continue
 		}
-		frame, _, ok := candump.Parse(line)
+		record, ok := candump.ParseRecord(line)
 		if !ok {
 			skipped++
 			continue
 		}
 		frames++
-		canAdapter.HandleMessage(&frame)
+		info := adapter.NewPacketInfoAt(&record.Frame, record.Timestamp)
+		info.NetworkID = record.Network
+		canAdapter.HandleMessageWithInfo(&record.Frame, info)
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

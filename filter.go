@@ -4,9 +4,15 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/google/cel-go/cel"
 	celast "github.com/google/cel-go/common/ast"
+	"github.com/google/cel-go/common/types"
+	"github.com/google/cel-go/common/types/ref"
+	"github.com/google/cel-go/common/types/traits"
+	"github.com/google/cel-go/interpreter"
+
 	"github.com/open-ships/n2k/pgn"
 )
 
@@ -17,6 +23,17 @@ type filter struct {
 	hasPost  bool        // true if expression references msg.* fields
 	preProg  cel.Program // evaluates metadata-only predicates (nil if none)
 	postProg cel.Program // evaluates full expression including msg fields (nil if preOnly)
+}
+
+func (c *config) prepareFilter() error {
+	if c.compiledFilter != nil || c.filterExpr == "" {
+		return nil
+	}
+	f, err := compileFilter(c.filterExpr)
+	if err == nil {
+		c.compiledFilter = f
+	}
+	return err
 }
 
 // newFullEnv creates a CEL environment with all variables (metadata + msg).
@@ -60,23 +77,27 @@ func compileFilter(expr string) (*filter, error) {
 		return nil, fmt.Errorf("filter expression must return bool, got %s", ast.OutputType())
 	}
 
-	// Collect top-level AND conjuncts.
-	conjuncts := flattenAnd(ast.NativeRep().Expr())
-
-	var metaExprs, msgExprs []string
-	for _, c := range conjuncts {
-		s, err := cel.ExprToString(c, ast.NativeRep().SourceInfo())
+	// The original program can run directly for metadata-only filters.
+	program, err := fullEnv.Program(ast)
+	if err != nil {
+		return nil, fmt.Errorf("creating filter program: %w", err)
+	}
+	if !referencesMsg(ast.NativeRep().Expr()) {
+		return &filter{preOnly: true, preProg: program}, nil
+	}
+	// Retain the original expression for post-decode short-circuit semantics.
+	f := &filter{hasPost: true, postProg: program}
+	var metaExprs []string
+	for _, c := range flattenAnd(ast.NativeRep().Expr()) {
+		if referencesMsg(c) {
+			continue
+		}
+		expr, err := cel.ExprToString(c, ast.NativeRep().SourceInfo())
 		if err != nil {
 			return nil, fmt.Errorf("unparsing conjunct: %w", err)
 		}
-		if referencesMsg(c) {
-			msgExprs = append(msgExprs, s)
-		} else {
-			metaExprs = append(metaExprs, "("+s+")")
-		}
+		metaExprs = append(metaExprs, "("+expr+")")
 	}
-
-	f := &filter{}
 
 	// Build pre-filter program from metadata-only conjuncts.
 	if len(metaExprs) > 0 {
@@ -93,21 +114,6 @@ func compileFilter(expr string) (*filter, error) {
 		if err != nil {
 			return nil, fmt.Errorf("creating pre-filter program: %w", err)
 		}
-	}
-
-	// Build post-filter program if any conjuncts reference msg.
-	if len(msgExprs) > 0 {
-		f.hasPost = true
-		// Post-filter evaluates the full expression (meta + msg conjuncts) so that
-		// short-circuit evaluation still works correctly.
-		postProg, err := fullEnv.Program(ast)
-		if err != nil {
-			return nil, fmt.Errorf("creating post-filter program: %w", err)
-		}
-		f.postProg = postProg
-	} else {
-		// Expression is metadata-only.
-		f.preOnly = true
 	}
 
 	return f, nil
@@ -175,61 +181,109 @@ func referencesMsg(e celast.Expr) bool {
 	return false
 }
 
-// evalPre evaluates the pre-filter against message metadata.
-// Returns true if the message should proceed to decoding.
-func (f *filter) evalPre(info pgn.MessageInfo) bool {
-	if f.preProg == nil {
-		return true
-	}
-	var priority int64
-	if info.Priority != nil {
-		priority = int64(*info.Priority)
-	}
-	var destination int64 = 255
-	if info.TargetId != nil {
-		destination = int64(*info.TargetId)
-	}
-	activation := map[string]any{
-		"pgn":         int64(info.PGN),
-		"source":      int64(info.SourceId),
-		"priority":    priority,
-		"destination": destination,
-	}
-	out, _, err := f.preProg.Eval(activation)
-	if err != nil {
-		return false
-	}
-	b, ok := out.Value().(bool)
-	return ok && b
+// A small per-evaluation activation avoids building a metadata map for
+// every frame. Programs are immutable and shared by concurrent scanners.
+type filterActivation struct {
+	pgn, source, priority, destination int64
+	msg                                traits.Mapper
 }
 
-// evalPostWithInfo evaluates the post-filter against decoded struct fields
-// combined with message metadata. Returns true if the message passes.
+func (a *filterActivation) Parent() interpreter.Activation { return nil }
+
+func (a *filterActivation) ResolveName(name string) (any, bool) {
+	switch name {
+	case "pgn":
+		return a.pgn, true
+	case "source":
+		return a.source, true
+	case "priority":
+		return a.priority, true
+	case "destination":
+		return a.destination, true
+	case "msg":
+		return a.msg, a.msg != nil
+	}
+	return nil, false
+}
+
+func (f *filter) evalPre(info pgn.MessageInfo) bool {
+	return evalPredicate(f.preProg, info, nil)
+}
+
 func (f *filter) evalPostWithInfo(info pgn.MessageInfo, fields map[string]any) bool {
-	if f.postProg == nil {
+	return evalPredicate(f.postProg, info, fields)
+}
+
+func evalPredicate(prog cel.Program, info pgn.MessageInfo, fields map[string]any) bool {
+	if prog == nil {
 		return true
 	}
-	var priority int64
+	a := &filterActivation{pgn: int64(info.PGN), source: int64(info.SourceId), destination: 255}
 	if info.Priority != nil {
-		priority = int64(*info.Priority)
+		a.priority = int64(*info.Priority)
 	}
-	var destination int64 = 255
 	if info.TargetId != nil {
-		destination = int64(*info.TargetId)
+		a.destination = int64(*info.TargetId)
 	}
-	activation := map[string]any{
-		"pgn":         int64(info.PGN),
-		"source":      int64(info.SourceId),
-		"priority":    priority,
-		"destination": destination,
-		"msg":         fields,
+	if fields != nil {
+		a.msg = filterFields{types.NewStringInterfaceMap(types.DefaultTypeAdapter, fields)}
 	}
-	out, _, err := f.postProg.Eval(activation)
-	if err != nil {
-		return false
+	out, _, err := prog.Eval(a)
+	return err == nil && out == types.True
+}
+
+// CEL uses Find for selections and presence tests, Get for indexing, and
+// Contains for membership. Apply the same case folding to all three paths.
+type filterFields struct{ traits.Mapper }
+
+func (f filterFields) Find(key ref.Val) (ref.Val, bool) {
+	if v, ok := f.Mapper.Find(key); ok || v != nil {
+		return v, ok
 	}
-	b, ok := out.Value().(bool)
-	return ok && b
+	if s, ok := key.(types.String); ok {
+		return f.Mapper.Find(types.String(strings.ToLower(string(s))))
+	}
+	return nil, false
+}
+
+func (f filterFields) Get(key ref.Val) ref.Val {
+	if v, ok := f.Find(key); ok || v != nil {
+		return v
+	}
+	return f.Mapper.Get(key)
+}
+
+func (f filterFields) Contains(key ref.Val) ref.Val {
+	if v, ok := f.Find(key); ok {
+		return types.True
+	} else if v != nil {
+		return v
+	}
+	return types.False
+}
+
+type filterField struct {
+	index       int
+	name, lower string
+}
+
+// Only decoded message types reach this cache. Values are immutable.
+var filterFieldCache sync.Map // reflect.Type -> []filterField
+
+func filterFieldsFor(t reflect.Type) []filterField {
+	if entry, ok := filterFieldCache.Load(t); ok {
+		return entry.([]filterField)
+	}
+	fields := make([]filterField, 0, t.NumField())
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() || field.Name == "Info" || field.Name == "Repeating1" || field.Name == "Repeating2" {
+			continue
+		}
+		fields = append(fields, filterField{i, field.Name, strings.ToLower(field.Name)})
+	}
+	filterFieldCache.Store(t, fields)
+	return fields
 }
 
 // structToFilterMap converts a decoded PGN struct to a map[string]any for CEL evaluation.
@@ -248,19 +302,10 @@ func structToFilterMap(v any) map[string]any {
 		return nil
 	}
 
-	rt := rv.Type()
-	m := make(map[string]any, rt.NumField()*2)
-
-	for i := 0; i < rt.NumField(); i++ {
-		field := rt.Field(i)
-
-		// Skip unexported fields.
-		if !field.IsExported() {
-			continue
-		}
-
-		fv := rv.Field(i)
-
+	fields := filterFieldsFor(rv.Type())
+	m := make(map[string]any, len(fields)*2)
+	for _, field := range fields {
+		fv := rv.Field(field.index)
 		// Dereference pointers; skip nil.
 		if fv.Kind() == reflect.Pointer {
 			if fv.IsNil() {
@@ -271,11 +316,8 @@ func structToFilterMap(v any) map[string]any {
 
 		val := convertNumeric(fv)
 
-		m[field.Name] = val
-		lower := strings.ToLower(field.Name)
-		if lower != field.Name {
-			m[lower] = val
-		}
+		m[field.name] = val
+		m[field.lower] = val
 	}
 
 	return m

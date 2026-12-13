@@ -188,7 +188,7 @@ func TestReliabilityRequiredResponseDuringMaximumBAM(t *testing.T) {
 	c, bus, address := newCitizenClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	transfer := c.WriteContext(ctx, &messageSnapshot{number: 65000, payload: make([]byte, 1785)})
+	transfer := c.WriteContext(ctx, &testWireMessage{pgn: 65000, payload: make([]byte, 1785)})
 	require.Eventually(t, func() bool { return len(framesWithPGN(bus.getWritten(), 60160)) > 0 }, time.Second, time.Millisecond)
 	started := time.Now()
 	bus.inbound <- isoRequestFrame(126996, 42, address)

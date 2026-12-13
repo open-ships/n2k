@@ -88,6 +88,10 @@ type FieldDescriptor struct {
 	// BitLength is the width of this field in bits. For variable-length fields,
 	// this may be a nominal/default length.
 	BitLength uint16 `json:"bitLength"`
+	// DynamicFieldLengthOverhead counts header bytes included in a dynamic
+	// length that precede the corresponding value on the wire.
+	DynamicFieldLengthOverhead uint16 `json:"dynamicFieldLengthOverhead,omitempty"`
+
 	// BitLengthField is the field order that defines a variable-length field's width.
 	BitLengthField *int `json:"bitLengthField,omitempty"`
 	// BitOffset is the absolute bit position of this field from the start of the PGN payload.

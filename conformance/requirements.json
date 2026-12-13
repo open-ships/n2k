@@ -99,6 +99,11 @@
           "package": "github.com/open-ships/n2k",
           "pattern": "^TestGatewayTransmitEchoStaysOutOfProtocolIngress$",
           "kind": "software"
+        },
+        {
+          "package": "github.com/open-ships/n2k",
+          "pattern": "^TestRequestDeadlineIncludesWriteQueue$",
+          "kind": "software"
         }
       ]
     },
@@ -177,6 +182,11 @@
         {
           "package": "github.com/open-ships/n2k/internal/adapter",
           "pattern": "^TestAddressedFastPacketsWithSameSequence$",
+          "kind": "software"
+        },
+        {
+          "package": "github.com/open-ships/n2k/internal/adapter",
+          "pattern": "^Test(FastPacketEveryLength|FastPacketRejectsShortFragments|FastPacketReplacementExpires)$",
           "kind": "software"
         }
       ]
@@ -776,6 +786,11 @@
           "package": "github.com/open-ships/n2k",
           "pattern": "^TestReliabilityReconnectAfterSupersededContentionGate$",
           "kind": "software"
+        },
+        {
+          "package": "github.com/open-ships/n2k",
+          "pattern": "^Test(BroadcastProviderFollowsReadyEpoch|BroadcastDropsResultFromOldClaim|SnapshotOwnsEncodedBytesAndHeader)$",
+          "kind": "software"
         }
       ]
     },
@@ -850,6 +865,11 @@
           "package": "github.com/open-ships/n2k/pgn",
           "pattern": "^TestCloneOwnsNestedFieldsAndWireState$",
           "kind": "software"
+        },
+        {
+          "package": "github.com/open-ships/n2k",
+          "pattern": "^Test(HubBacklogWrapsAndTransfersOwnership|MessageHubCloneErrorClosesSubscribers|DiagnosticsReportLostStartupEvents|ReplayRetainsFrameSnapshotAcrossReads|PipelineRetainedMessagesOwnBorrowedInput|AssembledObservationOwnership|ConcurrentReplayFilter)$",
+          "kind": "software"
         }
       ]
     },
@@ -897,6 +917,11 @@
           "package": "github.com/open-ships/n2k/pgn",
           "pattern": "^TestOpaqueRegisterTailPreservedAsData$",
           "kind": "software"
+        },
+        {
+          "package": "github.com/open-ships/n2k/pgn",
+          "pattern": "^Test(DynamicLengthIncludesRecordHeader|NavicoObjectAndDirectoryRecordBoundaries|DerivedValuesCannotUseSentinels|ExplicitSelectorMustMatchVariant)$",
+          "kind": "software"
         }
       ]
     },
@@ -918,6 +943,11 @@
         {
           "package": "github.com/open-ships/n2k",
           "pattern": "^TestReplayObservationsInterleavedFastPacketEpochs$",
+          "kind": "software"
+        },
+        {
+          "package": "github.com/open-ships/n2k",
+          "pattern": "^TestReplaySeparatesCapturesAndExpiresFastPackets$",
           "kind": "software"
         }
       ]

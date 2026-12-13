@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/brutella/can"
+	"github.com/open-ships/n2k/pgn"
 	"github.com/open-ships/n2k/raw"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,4 +61,52 @@ func TestObservationHubClonesAndFailsOnlySlowSubscriber(t *testing.T) {
 	hub.publish(first)
 	assert.ErrorIs(t, slow.terminalError(), ErrObservationOverflow)
 	assert.Equal(t, 0, hub.subscriberCount())
+}
+
+func TestPipelineRetainedMessagesOwnBorrowedInput(t *testing.T) {
+	for _, number := range []uint32{127250, 999999} {
+		var got pgn.Message
+		p, err := newReadPipeline(t.Context(), config{includeUnknown: true}, func(msg pgn.Message) { got = msg })
+		require.NoError(t, err)
+		o := raw.Observation{Kind: raw.KindMessage, PGN: number, Destination: pgn.Target(42), Payload: []byte{1, 2, 3, 4, 5, 6, 7, 0xfc}}
+		p.HandleObservation(o)
+		*o.Destination = 0
+		o.Payload[0] = 99
+		require.NotNil(t, got)
+		require.Equal(t, uint8(42), *got.(infoCarrier).MessageInfo().TargetId)
+		if number == 127250 {
+			wire, err := pgn.EncodeMessage(got)
+			require.NoError(t, err)
+			require.Equal(t, byte(1), wire[0])
+		} else {
+			require.Equal(t, byte(1), got.(*pgn.UnknownPGN).Data[0])
+		}
+	}
+}
+
+func TestAssembledObservationOwnership(t *testing.T) {
+	h := newObservationHub(2)
+	a, b := h.subscribe(), h.subscribe()
+	defer a.unsubscribe()
+	defer b.unsubscribe()
+	var decoded pgn.Message
+	p, err := newReadPipeline(t.Context(), config{}, func(m pgn.Message) { decoded = m })
+	require.NoError(t, err)
+	p.setObservationOutput(h.publish)
+	info := pgn.MessageInfo{PGN: 127250, TargetId: pgn.Target(42)}
+	data := []byte{1, 2, 3, 4, 5, 6, 7, 0xfc}
+	p.InjectAssembled(info, data)
+	require.Len(t, a.ch, 1)
+	require.Len(t, b.ch, 1)
+	first, second := <-a.ch, <-b.ch
+	data[0], *info.TargetId = 11, 12
+	require.Equal(t, byte(1), first.Payload[0])
+	require.Equal(t, uint8(42), *first.Destination)
+	first.Payload[0], *first.Destination = 21, 22
+	require.Equal(t, byte(1), second.Payload[0])
+	require.Equal(t, uint8(42), *second.Destination)
+	wire, err := pgn.EncodeMessage(decoded)
+	require.NoError(t, err)
+	require.Equal(t, byte(1), wire[0])
+	require.Equal(t, uint8(42), *decoded.(*pgn.VesselHeading).Info.TargetId)
 }

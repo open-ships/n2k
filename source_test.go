@@ -16,7 +16,7 @@ func TestReplaySource(t *testing.T) {
 		{ID: 0x09F10D02, Length: 8, Data: [8]uint8{8, 7, 6, 5, 4, 3, 2, 1}},
 	}
 
-	src := replaySourceForTest(frames)
+	src := newFrameReplay(frames)
 	received := make([]can.Frame, 0)
 	ctx := context.Background()
 
@@ -39,8 +39,8 @@ func TestFanIn(t *testing.T) {
 	}
 
 	sources := []source{
-		replaySourceForTest(frames1),
-		replaySourceForTest(frames2),
+		newFrameReplay(frames1),
+		newFrameReplay(frames2),
 	}
 
 	received := make([]can.Frame, 0)
@@ -61,7 +61,7 @@ func TestReplaySourceContextCancel(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	src := replaySourceForTest(frames)
+	src := newFrameReplay(frames)
 
 	count := 0
 	cancel() // cancel before running
@@ -73,10 +73,28 @@ func TestReplaySourceContextCancel(t *testing.T) {
 	assert.Less(t, count, 1000)
 }
 
-func replaySourceForTest(frames []can.Frame) *replaySource {
-	observations := make([]raw.Observation, 0, len(frames))
-	for _, frame := range frames {
-		observations = append(observations, frameObservation(frame, "replay", "replay", raw.DirectionReceived))
+func TestReplayRetainsFrameSnapshotAcrossReads(t *testing.T) {
+	input := []can.Frame{{ID: 0x09F10D01, Length: 1, Data: [8]byte{42}}}
+	cfg := config{}
+	Replay(input).apply(&cfg)
+	input[0].Data[0] = 8
+	var saved raw.Observation
+	for attempt := range 2 {
+		err := cfg.sources[0].run(t.Context(), slog.Default(), func(o raw.Observation) {
+			assert.Equal(t, byte(42), o.Frame.Data[0])
+			assert.Equal(t, "replay", o.NetworkID)
+			assert.Equal(t, "replay", o.AdapterID)
+			assert.Equal(t, raw.DirectionReceived, o.Direction)
+			assert.False(t, o.Timestamp.IsZero())
+			assert.Equal(t, o.Timestamp, o.ReceivedAt)
+			if attempt == 0 {
+				saved = o
+				saved.Frame.Data[0] = 1
+			} else {
+				assert.Equal(t, saved.Timestamp, o.Timestamp)
+				assert.NotSame(t, saved.Frame, o.Frame)
+			}
+		})
+		assert.NoError(t, err)
 	}
-	return &replaySource{observations: observations}
 }

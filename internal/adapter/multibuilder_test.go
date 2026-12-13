@@ -74,7 +74,7 @@ var testData = `
 func TestBigPacket(t *testing.T) {
 
 	m := NewMultiBuilder()
-	var p *decoder.Packet
+	var p decoder.Packet
 	lines := strings.Split(testData, "\n")
 	for _, line := range lines {
 		if len(line) == 0 {
@@ -83,7 +83,7 @@ func TestBigPacket(t *testing.T) {
 		frame := CanFrameFromRaw(line)
 		pInfo := NewPacketInfo(&frame)
 		p = decoder.NewPacket(pInfo, frame.Data[:])
-		m.Add(p)
+		m.Add(&p)
 	}
 	assert.True(t, p.Complete)
 }
@@ -94,7 +94,7 @@ func TestBigPacket(t *testing.T) {
 //     fits in frame 0. The packet should be immediately Complete after a single Add() call.
 //
 //  2. Out-of-order initial frame: Sending frame 1 before frame 0. The sequence should not
-//     be complete, and the sequence entry should exist in the MultiBuilder's map.
+//     be complete or occupy a slot in the MultiBuilder.
 //
 //  3. Multi-frame in-order assembly: Sending frames 0-4 in order for a 32-byte payload.
 //     The packet should be Complete after frame 4 with exactly 32 bytes of data.
@@ -116,18 +116,18 @@ func TestFastPacket(t *testing.T) {
 	pInfo := NewPacketInfo(&can.Frame{ID: framer.BuildCANID(130820, 1, 10, 0), Length: 8})
 	data := []uint8{160, 5, 163, 153, 32, 128, 1, 255}
 	p := decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.True(t, p.Complete)
 	assert.True(t, p.Valid())
 
 	// --- Scenario 2: Out-of-order initial frame ---
 	// Sending frame 1 (0xa1 = seqId=5, frameNum=1) before frame 0. The MultiBuilder should
-	// accept it but the sequence won't be complete. Verify the sequence exists.
+	// ignore this orphan without allocating a sequence.
 	m = NewMultiBuilder()
 	p = decoder.NewPacket(NewPacketInfo(&can.Frame{ID: framer.BuildCANID(130820, 1, 10, 0), Length: 8}), []uint8{161, 5, 163, 153, 32, 128, 1, 255})
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
-	assert.NotNil(t, m.sequences[keyForPacket(p)])
+	assert.Empty(t, m.sequences)
 
 	// --- Scenario 3: Multi-frame in-order assembly ---
 	// Test a 5-frame sequence for PGN 130820 (using CAN ID 0x09F20183).
@@ -138,24 +138,24 @@ func TestFastPacket(t *testing.T) {
 	pInfo = NewPacketInfo(&can.Frame{ID: 0x09F20183})
 	data = []uint8{0x60, 0x20, 0x00, 0x10, 0x13, 0x80, 0x0C, 0x70}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	assert.True(t, p.Fast)
 	data = []uint8{0x61, 0x86, 0x0A, 0x05, 0x80, 0x00, 0x58, 0xE8}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x62, 0x55, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x7F}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x63, 0x00, 0x00, 0x00, 0x00, 0x10, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x64, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.True(t, p.Complete)
 	assert.Equal(t, 32, len(p.Data))
 	comp := p.Data // Save assembled data for comparison in later tests.
@@ -167,24 +167,24 @@ func TestFastPacket(t *testing.T) {
 	// Frame 0 must be first!
 	data = []uint8{0x60, 0x20, 0x00, 0x10, 0x13, 0x80, 0x0C, 0x70}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x63, 0x00, 0x00, 0x00, 0x00, 0x10, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x61, 0x86, 0x0A, 0x05, 0x80, 0x00, 0x58, 0xE8}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x62, 0x55, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x7F}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	assert.True(t, p.Fast)
 	data = []uint8{0x64, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.True(t, p.Complete)
 	assert.Equal(t, 32, len(p.Data))
 	assert.Equal(t, comp, p.Data)
@@ -193,24 +193,24 @@ func TestFastPacket(t *testing.T) {
 	m = NewMultiBuilder()
 	data = []uint8{0x60, 0x20, 0x00, 0x10, 0x13, 0x80, 0x0C, 0x70}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x63, 0x00, 0x00, 0x00, 0x00, 0x10, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x61, 0x86, 0x0A, 0x05, 0x80, 0x00, 0x58, 0xE8}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x62, 0x55, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x7F}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	assert.True(t, p.Fast)
 	data = []uint8{0x64, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.True(t, p.Complete)
 	assert.Equal(t, 32, len(p.Data))
 	assert.Equal(t, comp, p.Data)
@@ -222,29 +222,29 @@ func TestFastPacket(t *testing.T) {
 	m = NewMultiBuilder()
 	data = []uint8{0x60, 0x20, 0x00, 0x10, 0x13, 0x80, 0x0C, 0x70}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x63, 0x00, 0x00, 0x00, 0x00, 0x10, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	data = []uint8{0x61, 0x86, 0x0A, 0x05, 0x80, 0x00, 0x58, 0xE8}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	// Duplicate frame 1 -- triggers sequence reset.
 	data = []uint8{0x61, 0x86, 0x0A, 0x05, 0x80, 0x00, 0x58, 0xE8}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	// After reset, sequence is incomplete. Continue with remaining frames.
 	data = []uint8{0x62, 0x55, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x7F}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	assert.False(t, p.Complete)
 	assert.True(t, p.Fast)
 	data = []uint8{0x64, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF}
 	p = decoder.NewPacket(pInfo, data)
-	m.Add(p)
+	m.Add(&p)
 	// Packet should NOT be complete because the reset lost frames 0 and 3.
 	assert.False(t, p.Complete)
 	assert.NotEqual(t, 32, len(p.Data))
@@ -254,14 +254,14 @@ func TestFastPacket(t *testing.T) {
 func TestAddressedFastPacketsWithSameSequence(t *testing.T) {
 	builder := NewMultiBuilder()
 	const pgnNumber = 126208
-	frame := func(destination, seq byte, value byte) *decoder.Packet {
+	frame := func(destination, seq byte, value byte) decoder.Packet {
 		f := can.Frame{ID: framer.BuildCANID(pgnNumber, 6, 30, destination)}
 		data := []byte{seq, value, value, value}
 		if seq == 0 {
 			data = []byte{0, 9, value, value, value, value, value, value}
 		}
 		p := decoder.NewPacket(NewPacketInfo(&f), data)
-		builder.Add(p)
+		builder.Add(&p)
 		return p
 	}
 	for _, address := range []byte{0, 42, 255} {

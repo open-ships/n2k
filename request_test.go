@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-ships/n2k/internal/framer"
@@ -193,4 +194,36 @@ func TestGatewayTransmitEchoStaysOutOfProtocolIngress(t *testing.T) {
 		t.Fatal("timed out waiting for the received reply")
 	}
 	require.Empty(t, framesWithPGN(mb.getWritten(), 126996))
+}
+
+func TestRequestDeadlineIncludesWriteQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, bus, _ := newCitizenClient(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		transfer := c.WriteContext(ctx, &testWireMessage{pgn: 65000, payload: make([]byte, 1785)})
+		synctest.Wait()
+		require.NotEmpty(t, framesWithPGN(bus.getWritten(), 60160))
+		start := time.Now()
+		_, err := Request[*pgn.ProductInformation](t.Context(), c, 42)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, defaultRequestTimeout, time.Since(start))
+		require.Empty(t, c.correlator.waiters)
+
+		// A caller can also abandon a queued request with its own cause.
+		cause := errors.New("request no longer needed")
+		caller, abandon := context.WithCancelCause(t.Context())
+		time.AfterFunc(50*time.Millisecond, func() { abandon(cause) })
+		_, err = Request[*pgn.ProductInformation](caller, c, 42)
+		require.ErrorIs(t, err, cause)
+		require.Empty(t, c.correlator.waiters)
+
+		cancel()
+		require.ErrorIs(t, transfer.Wait(), context.Canceled)
+		synctest.Wait()
+		require.Empty(t, c.writeCh)
+		for _, frame := range framesWithPGN(bus.getWritten(), 59904) {
+			require.NotEqual(t, uint8(42), framer.ParseCANID(frame.ID).Destination)
+		}
+	})
 }

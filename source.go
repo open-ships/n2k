@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/brutella/can"
 	"github.com/open-ships/n2k/internal/canbus"
@@ -62,18 +63,38 @@ func (s *usbCANSource) run(ctx context.Context, log *slog.Logger, handler func(r
 
 func (s *usbCANSource) newBus(log *slog.Logger) Bus { return canbus.NewUSBCAN(log, s.port) }
 
+// Keep the option's timestamp and an owned frame together. The larger
+// observation is needed only when the source is actually read.
+type replayFrame struct {
+	frame     can.Frame
+	timestamp time.Time
+}
+
+func newFrameReplay(frames []can.Frame) *replaySource {
+	copied := make([]replayFrame, len(frames))
+	for i, frame := range frames {
+		copied[i] = replayFrame{frame: frame, timestamp: time.Now()}
+	}
+	return &replaySource{frames: copied}
+}
+
 type replaySource struct {
+	frames       []replayFrame
 	observations []raw.Observation
 }
 
 func (s *replaySource) run(ctx context.Context, log *slog.Logger, handler func(raw.Observation)) error {
-	for _, observation := range s.observations {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			handler(observation.Clone())
+	for _, item := range s.frames {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		handler(frameObservationAt(item.frame, "replay", "replay", raw.DirectionReceived, item.timestamp))
+	}
+	for _, observation := range s.observations {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		handler(observation.Clone())
 	}
 	return nil
 }

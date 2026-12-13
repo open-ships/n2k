@@ -173,3 +173,125 @@ func TestSchemaV10TrailingSpares(t *testing.T) {
 		require.Equal(t, pa, got)
 	}
 }
+
+func TestDynamicLengthIncludesRecordHeader(t *testing.T) {
+	wire, err := hex.DecodeString("1399ff0006010004020100aa04020200bb")
+	require.NoError(t, err)
+	m, err := DecodePayload(MessageInfo{PGN: 130823}, wire)
+	require.NoError(t, err)
+	report := m.(*NavicoDataTypeSourceDirectoryFullReport)
+	require.Len(t, report.Repeating1, 2)
+	require.Equal(t, []byte{0xaa}, report.Repeating1[0].Value)
+	require.Equal(t, []byte{0xbb}, report.Repeating1[1].Value)
+	require.Equal(t, uint64(4), *report.Repeating1[1].Length)
+	original, err := report.EncodePayload()
+	require.NoError(t, err)
+	require.Equal(t, wire, original)
+
+	*report.Part = 2
+	edited, err := report.EncodePayload()
+	require.NoError(t, err)
+	wire[5] = 2
+	require.Equal(t, wire, edited)
+
+	report.Repeating1[1].Value = nil
+	empty, err := report.EncodePayload()
+	require.NoError(t, err)
+	wire[12] = 3
+	require.Equal(t, wire[:len(wire)-1], empty)
+	var decoded NavicoDataTypeSourceDirectoryFullReport
+	require.NoError(t, decoded.DecodePayload(empty))
+	require.Len(t, decoded.Repeating1, 2)
+	require.Empty(t, decoded.Repeating1[1].Value)
+	for length := byte(0); length < 3; length++ {
+		invalid := bytes.Clone(empty)
+		invalid[12] = length
+		require.ErrorContains(t, decoded.DecodePayload(invalid), "header")
+		require.Len(t, decoded.Repeating1, 2)
+		require.Equal(t, uint64(3), *decoded.Repeating1[1].Length)
+	}
+}
+
+func TestDerivedValuesCannotUseSentinels(t *testing.T) {
+	ack := &NmeaAcknowledgeGroupFunction{Pgn: new(uint64(127250)), Repeating1: make([]NmeaAcknowledgeGroupFunctionRepeating1, 252)}
+	_, err := ack.EncodePayload()
+	require.NoError(t, err)
+	for range 3 {
+		ack.Repeating1 = append(ack.Repeating1, NmeaAcknowledgeGroupFunctionRepeating1{})
+		_, err = ack.EncodePayload()
+		require.ErrorContains(t, err, "sentinel")
+	}
+
+	m := &BGKeyValueData{Repeating1: []BGKeyValueDataRepeating1{
+		{Key: new(uint64(1)), Value: make([]byte, 13)},
+		{Key: new(uint64(2)), Value: []byte{1}},
+	}}
+	wire, err := m.EncodePayload()
+	require.NoError(t, err)
+	var decoded BGKeyValueData
+	require.NoError(t, decoded.DecodePayload(wire))
+	require.Len(t, decoded.Repeating1, 2)
+	for _, length := range []int{14, 15, 16} {
+		decoded.Repeating1[0].Value = make([]byte, length)
+		_, err = decoded.EncodePayload()
+		require.ErrorContains(t, err, "Length")
+	}
+	// A captured special length is still replayable, but a new or edited
+	// value must fit in an ordinary (non-sentinel) length.
+	wire[3] |= 0xf0
+	require.NoError(t, decoded.DecodePayload(wire))
+	replayed, err := decoded.EncodePayload()
+	require.NoError(t, err)
+	require.Equal(t, wire, replayed)
+}
+
+func TestExplicitSelectorMustMatchVariant(t *testing.T) {
+	m := &NmeaCommandGroupFunction{Pgn: new(uint64(127250)), Priority: new(uint64(3))}
+	wire, err := m.EncodePayload()
+	require.NoError(t, err)
+	require.Equal(t, byte(1), wire[0])
+	m.FunctionCode = new(uint64(1))
+	explicit, err := m.EncodePayload()
+	require.NoError(t, err)
+	require.Equal(t, wire, explicit)
+	m.FunctionCode = new(uint64(2))
+	_, err = m.EncodePayload()
+	require.ErrorContains(t, err, "Function Code")
+	require.NoError(t, m.DecodePayload(wire))
+	*m.FunctionCode = 2
+	_, err = m.EncodePayload()
+	require.ErrorContains(t, err, "Function Code")
+}
+
+func TestNavicoObjectAndDirectoryRecordBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		msg    PGN
+	}{
+		{"1399ffc60009012ffd0000005c00", &NavicoUdbDatabaseObjectDump{}},
+		{"1399ff00050100", &NavicoDataTypeSourceDirectory{}},
+	} {
+		t.Run(fmt.Sprint(tc.msg.PGNNumber()), func(t *testing.T) {
+			wire, err := hex.DecodeString(tc.header + "04020100aa05020200bbcc")
+			require.NoError(t, err)
+			m, err := DecodePayload(MessageInfo{PGN: tc.msg.PGNNumber()}, wire)
+			require.NoError(t, err)
+			require.IsType(t, tc.msg, m)
+			switch v := m.(type) {
+			case *NavicoUdbDatabaseObjectDump:
+				require.Len(t, v.Repeating1, 2)
+				require.Equal(t, []byte{0xbb, 0xcc}, v.Repeating1[1].Value)
+				v.Repeating1[1].Value = []byte{0xdd}
+			case *NavicoDataTypeSourceDirectory:
+				require.Len(t, v.Repeating1, 2)
+				require.Equal(t, []byte{0xbb, 0xcc}, v.Repeating1[1].Value)
+				v.Repeating1[1].Value = []byte{0xdd}
+			}
+			edited, err := m.EncodePayload()
+			require.NoError(t, err)
+			expected, err := hex.DecodeString(tc.header + "04020100aa04020200dd")
+			require.NoError(t, err)
+			require.Equal(t, expected, edited)
+		})
+	}
+}
