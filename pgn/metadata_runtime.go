@@ -42,6 +42,7 @@ type SourceFieldDefinition struct {
 	Name                                string
 	Description                         string
 	BitLength                           *uint16
+	DynamicFieldLengthOverhead          uint16
 	BitLengthField                      *int
 	BitOffset                           *uint16
 	BitStart                            *uint16
@@ -188,9 +189,6 @@ func codecSupport(def SourceDefinition) (bool, bool, []string) {
 			limitations = append(limitations, fmt.Sprintf("field %d (%s) requires an unambiguous fixed-width commanded PGN field", field.Order, field.Name))
 		}
 	}
-	if def.StructName == "NavicoUdbDatabaseObjectDump" || def.StructName == "NavicoDataTypeSourceDirectory" {
-		limitations = append(limitations, "record lengths include a sub-record header absent from the source field layout")
-	}
 	return len(limitations) == 0, len(limitations) == 0, limitations
 }
 
@@ -216,6 +214,7 @@ func fieldDescriptorFromSource(field SourceFieldDefinition) *FieldDescriptor {
 		Name:                                field.Name,
 		Description:                         field.Description,
 		BitLength:                           bitLength,
+		DynamicFieldLengthOverhead:          field.DynamicFieldLengthOverhead,
 		BitLengthField:                      field.BitLengthField,
 		BitOffset:                           bitOffset,
 		BitLengthVariable:                   field.BitLengthVariable || field.BitLength == nil,
@@ -347,12 +346,3 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
-
-func sourceUint8(v uint8) *uint8       { return &v }
-func sourceInt(v int) *int             { return &v }
-func sourceUint16(v uint16) *uint16    { return &v }
-func sourceFloat64(v float64) *float64 { return &v }
-func sourceBool(v bool) *bool          { return &v }
-func sourceInt64(v int64) *int64       { return &v }
-
-func sourceMatch(v int) *int { return &v }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"reflect"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -170,7 +169,7 @@ type Client struct {
 }
 
 type writeJob struct {
-	msg           pgn.Message
+	snapshot      messageSnapshot
 	result        *WriteResult
 	protocol      bool
 	protocolClass protocolWriteClass
@@ -299,15 +298,9 @@ func NewUnstartedClient(ctx context.Context, opts ...Option) (*Client, error) {
 		}
 	}
 
-	// Compile the CEL filter eagerly (and discard the result) so a bad
-	// expression fails fast regardless of bus/replay mode. The read
-	// pipeline (built in initBus for bus clients, or per-Scanner call for
-	// replay clients) compiles its own copy; this preserves NewClient's
-	// eager-error contract without threading the compiled filter through.
-	if cfg.filterExpr != "" {
-		if _, err := compileFilter(cfg.filterExpr); err != nil {
-			return nil, fmt.Errorf("n2k: compiling filter: %w", err)
-		}
+	// Validate eagerly and reuse the same program for every replay scanner.
+	if err := cfg.prepareFilter(); err != nil {
+		return nil, fmt.Errorf("n2k: compiling filter: %w", err)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -508,7 +501,7 @@ func (c *Client) initBus(cfg config) error {
 	})
 	go func() {
 		defer c.recoverGoroutine("heartbeat")
-		c.heartbeat.run(c.ctx, c.heartbeatReadiness)
+		c.heartbeat.run(c.ctx, c.scheduledReadiness)
 	}()
 
 	// Determine claiming mode.
@@ -1092,7 +1085,7 @@ func (c *Client) WriteContext(ctx context.Context, msg pgn.Message) *WriteResult
 		return wr
 	}
 	select {
-	case c.writeCh <- writeJob{msg: snapshot, result: wr, ctx: jobCtx, stop: stop}:
+	case c.writeCh <- writeJob{snapshot: snapshot, result: wr, ctx: jobCtx, stop: stop}:
 		c.applicationWritesAccepted.Add(1)
 	default:
 		stop()
@@ -1161,7 +1154,7 @@ func (c *Client) runWriteJob(job writeJob) {
 			}
 		}
 	}()
-	c.finishWriteJob(job, c.doWriteContext(job.ctx, job.msg))
+	c.finishWriteJob(job, c.doWriteContext(job.ctx, job.snapshot))
 }
 
 func (c *Client) finishWriteJob(job writeJob, err error) {
@@ -1191,19 +1184,11 @@ func (c *Client) finishWriteJob(job writeJob, err error) {
 	}
 }
 
-// doWrite performs the synchronous work of encoding and framing a PGN message.
-func (c *Client) doWriteContext(ctx context.Context, msg pgn.Message) error {
+// doWriteContext transmits the immutable snapshot admitted by the caller.
+func (c *Client) doWriteContext(ctx context.Context, msg messageSnapshot) error {
 	if err := c.checkWriteContext(ctx); err != nil {
 		return err
 	}
-	if msg == nil {
-		return errors.New("n2k: cannot write a nil message")
-	}
-	v := reflect.ValueOf(msg)
-	if v.Kind() == reflect.Pointer && v.IsNil() {
-		return fmt.Errorf("n2k: cannot write a nil %T", msg)
-	}
-
 	// Wait for address readiness before sending.
 	c.mu.Lock()
 	ready := c.txReady
@@ -1233,46 +1218,7 @@ func (c *Client) doWriteContext(ctx context.Context, msg pgn.Message) error {
 		return err
 	}
 
-	pgnNum := msg.PGNNumber()
-
-	// Check that msg implements pgn.PGN and extract its MessageInfo.
-	pgnMsg, ok := msg.(pgn.PGN)
-	if !ok {
-		return fmt.Errorf("n2k: %T does not implement pgn.PGN", msg)
-	}
-	if pgnNum > 0x3FFFF {
-		return fmt.Errorf("n2k: PGN %d exceeds the 18-bit range", pgnNum)
-	}
-	if pgnNum&0x20000 != 0 {
-		return fmt.Errorf("n2k: PGN %d sets the reserved CAN-ID bit", pgnNum)
-	}
-	pduFormat := uint8((pgnNum >> 8) & 0xFF)
-	if pduFormat < 240 && pgnNum&0xFF != 0 {
-		return fmt.Errorf("n2k: PDU1 PGN %d must have a zero group-extension byte", pgnNum)
-	}
-
-	payload, err := pgn.EncodeMessage(msg)
-	if err != nil {
-		return fmt.Errorf("n2k: encode PGN %d: %w", pgnNum, err)
-	}
-
-	info := pgnMsg.MessageInfo()
-
-	var priority uint8 = 6
-	if info.Priority != nil {
-		priority = *info.Priority
-	}
-	if priority > 7 {
-		return fmt.Errorf("n2k: priority %d is outside 0-7", priority)
-	}
-
-	var destination uint8 = 255
-	if info.TargetId != nil {
-		destination = *info.TargetId
-	}
-	if info.TargetId != nil && destination != framer.BroadcastAddr && pduFormat >= 240 {
-		return fmt.Errorf("n2k: PDU2 PGN %d cannot target address %d", pgnNum, destination)
-	}
+	pgnNum, priority, destination, payload := msg.number, msg.priority, msg.destination, msg.payload
 
 	// Read sourceAddr under lock.
 	c.mu.Lock()

@@ -308,6 +308,9 @@ it does not send CTS or acknowledgments and does not require peer CTS records
 in the capture. Missing or expired transfers are discarded. Assembly precedes
 PGN filtering, so `Filter("pgn == 65240")` can select a transported message.
 Without a filter, the individual TP control/data messages remain visible too.
+Assembly keeps each adapter and network pair separate, even when two files
+use the same interface name. Fast packets expire after two seconds of
+inactivity on either the capture clock or the receiving host.
 
 `WithBus` is for `NewClient`. To read a custom bus, use `client.Receive()`,
 `client.Scanner()`, or `client.Observations()`; standalone readers reject it.
@@ -537,7 +540,9 @@ for msg, err := range n2k.Receive(ctx,
 | `destination` | `int` | Destination address (255 = broadcast) |
 | `msg.<field>` | varies | Decoded struct field (case-insensitive), in raw wire ticks |
 
-Repeating-group slice fields (`Repeating1`/`Repeating2`) are not addressable in filter expressions.
+Use the metadata variables for headers. The `msg` object excludes `Info`,
+`Repeating1`, `Repeating2`, and fields whose value is nil. For example,
+`has(msg.HEADING)` checks whether a heading is available.
 
 ### Options
 
@@ -669,8 +674,9 @@ NMEA 2000 requires of a transmitting device:
 All of this runs on a dedicated decode path, so a `Filter(...)` expression
 never breaks protocol behavior.
 
-**Request/response** — ask another device for a PGN and await its typed reply
-(default timeout 1250ms, the ISO 11783 response time):
+**Request/response** — ask another device for a PGN and await its typed reply.
+The deadline covers queueing, transmission and the reply. Without a caller
+deadline, the timeout is 1,250 ms.
 
 ```go
 pi, err := n2k.Request[*pgn.ProductInformation](ctx, client, 0x23)
@@ -679,9 +685,11 @@ if err == nil {
 }
 ```
 
-**Periodic broadcasts** — transmit a PGN on a schedule; the provider runs on
-every tick (return nil to skip a tick). Prefer `BroadcastPGN`, which registers
-the PGN immediately for deterministic replacement and group-function retiming:
+**Periodic broadcasts** — the provider runs on each tick while the client is
+ready. Return nil to skip a tick. Disconnects and address changes cancel the
+current provider context. The schedule resumes with a fresh call when the
+new claim settles. `BroadcastPGN` registers the PGN immediately for
+replacement and group-function retiming.
 
 ```go
 stop, err := client.BroadcastPGN(127250, time.Second, func(ctx context.Context) pgn.Message {

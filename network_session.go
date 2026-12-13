@@ -211,9 +211,9 @@ func (c *Client) stopContentionTimerLocked() {
 	}
 }
 
-// heartbeatReadiness returns the lifetime that invalidates a scheduled tick
+// scheduledReadiness returns the lifetime that invalidates a scheduled tick
 // and a gate to wait on when the claim is not ready. A nil gate means ready.
-func (c *Client) heartbeatReadiness() (context.Context, <-chan struct{}) {
+func (c *Client) scheduledReadiness() (context.Context, <-chan struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.claimed {

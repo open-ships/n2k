@@ -27,7 +27,7 @@ func TestProtocolTransmissionHasDedicatedAdmission(t *testing.T) {
 	client, cancel := protocolQueueTestClient()
 	defer cancel()
 
-	client.writeCh <- writeJob{msg: &pgn.VesselHeading{}, result: newWriteResult()}
+	client.writeCh <- writeJob{snapshot: messageSnapshot{number: 127250}, result: newWriteResult()}
 	result := client.writeProtocol("heartbeat", protocolRequired, &pgn.Heartbeat{})
 
 	assert.Len(t, client.writeCh, 1)

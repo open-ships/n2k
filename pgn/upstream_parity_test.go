@@ -60,6 +60,7 @@ type sourceField struct {
 	Name                                string   `json:"Name"`
 	Description                         text     `json:"Description"`
 	BitLength                           *uint16  `json:"BitLength"`
+	DynamicFieldLengthOverhead          uint16   `json:"DynamicFieldLengthOverhead"`
 	BitLengthField                      *int     `json:"BitLengthField"`
 	BitLengthVariable                   bool     `json:"BitLengthVariable"`
 	BitOffset                           *uint16  `json:"BitOffset"`
@@ -408,6 +409,9 @@ func compareUpstreamPGN(def sourcePGN, local *PgnInfo) []string {
 		}
 		if upstreamField.BitLength != nil && localField.BitLength != *upstreamField.BitLength {
 			mismatches = append(mismatches, fmt.Sprintf("%s: bitLength local=%d upstream=%d", fieldPrefix, localField.BitLength, *upstreamField.BitLength))
+		}
+		if localField.DynamicFieldLengthOverhead != upstreamField.DynamicFieldLengthOverhead {
+			mismatches = append(mismatches, fmt.Sprintf("%s: dynamicFieldLengthOverhead local=%d upstream=%d", fieldPrefix, localField.DynamicFieldLengthOverhead, upstreamField.DynamicFieldLengthOverhead))
 		}
 		expectedVariable := upstreamField.BitLengthVariable || upstreamField.BitLength == nil
 		if localField.BitLengthVariable != expectedVariable {

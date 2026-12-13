@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/brutella/can"
-	"github.com/open-ships/n2k/internal/adapter"
 	"github.com/open-ships/n2k/internal/decoder"
+	"github.com/open-ships/n2k/internal/framer"
 	"github.com/open-ships/n2k/pgn"
 	"github.com/open-ships/n2k/raw"
 )
@@ -38,8 +38,9 @@ const (
 	DirectionTransmitted = raw.DirectionTransmitted
 )
 
+// normalizeObservation fills in the header on a value copy. Frame and
+// payload storage is borrowed until a consumer retains or publishes it.
 func normalizeObservation(observation raw.Observation) raw.Observation {
-	observation = observation.Clone()
 	if observation.ReceivedAt.IsZero() {
 		observation.ReceivedAt = time.Now()
 	}
@@ -53,13 +54,12 @@ func normalizeObservation(observation raw.Observation) raw.Observation {
 		observation.Kind = raw.KindFrame
 	}
 	if observation.Frame != nil {
-		id := adapter.NewPacketInfoAt(observation.Frame, observation.Timestamp)
-		observation.PGN = id.PGN
-		if id.Priority != nil {
-			observation.Priority = *id.Priority
+		id := framer.ParseCANID(observation.Frame.ID)
+		observation.PGN, observation.Priority, observation.Source = id.PGN, id.Priority, id.Source
+		observation.Destination = nil
+		if id.Addressed {
+			observation.Destination = pgn.Target(id.Destination)
 		}
-		observation.Source = id.SourceId
-		observation.Destination = id.TargetId
 	}
 	return observation
 }
@@ -121,7 +121,7 @@ func Observe(ctx context.Context, opts ...Option) iter.Seq2[Observation, error] 
 			defer close(observations)
 			runErr := runSources(observeCtx, cfg.logger, cfg.sources, func(observation raw.Observation) {
 				select {
-				case observations <- normalizeObservation(observation):
+				case observations <- normalizeObservation(observation).Clone():
 				case <-observeCtx.Done():
 				}
 			})
@@ -131,7 +131,7 @@ func Observe(ctx context.Context, opts ...Option) iter.Seq2[Observation, error] 
 		}()
 
 		for observation := range observations {
-			if !yield(observation.Clone(), nil) {
+			if !yield(observation, nil) {
 				return
 			}
 		}
@@ -144,34 +144,18 @@ func Observe(ctx context.Context, opts ...Option) iter.Seq2[Observation, error] 
 	}
 }
 
-func messageInfoForObservation(observation raw.Observation) pgn.MessageInfo {
-	var info pgn.MessageInfo
-	if observation.Frame != nil {
-		info = adapter.NewPacketInfoAt(observation.Frame, observation.Timestamp)
-	} else {
-		priority := observation.Priority
-		info = pgn.MessageInfo{
-			Timestamp: observation.Timestamp,
-			Priority:  &priority,
-			PGN:       observation.PGN,
-			SourceId:  observation.Source,
-		}
-		if observation.Destination != nil {
-			destination := *observation.Destination
-			info.TargetId = &destination
-		}
+// Use the normalized header for frames and gateway-assembled messages alike.
+func messageInfoForObservation(o raw.Observation) pgn.MessageInfo {
+	return pgn.MessageInfo{
+		Timestamp: o.Timestamp, ReceivedAt: o.ReceivedAt,
+		TransportTimestamp: o.TransportTimestamp, HasTransportTimestamp: o.HasTransportTimestamp,
+		AdapterID: o.AdapterID, NetworkID: o.NetworkID, Direction: o.Direction,
+		ConnectionEpoch: o.ConnectionEpoch, ClaimEpoch: o.ClaimEpoch,
+		Priority: pgn.Priority(o.Priority), PGN: o.PGN, SourceId: o.Source, TargetId: o.Destination,
 	}
-	info.ReceivedAt = observation.ReceivedAt
-	info.TransportTimestamp = observation.TransportTimestamp
-	info.HasTransportTimestamp = observation.HasTransportTimestamp
-	info.AdapterID = observation.AdapterID
-	info.NetworkID = observation.NetworkID
-	info.Direction = observation.Direction
-	info.ConnectionEpoch = observation.ConnectionEpoch
-	info.ClaimEpoch = observation.ClaimEpoch
-	return info
 }
 
+// The synchronous observation sink makes the owned copies it delivers.
 func observationFromPacket(kind raw.Kind, packet decoder.Packet, reason string) raw.Observation {
 	info := packet.Info
 	observation := raw.Observation{
@@ -187,21 +171,21 @@ func observationFromPacket(kind raw.Kind, packet decoder.Packet, reason string) 
 		ClaimEpoch:            info.ClaimEpoch,
 		PGN:                   info.PGN,
 		Source:                info.SourceId,
-		Payload:               append([]byte(nil), packet.Data...),
+		Destination:           info.TargetId,
+		Payload:               packet.Data,
 		Error:                 reason,
 	}
 	if info.Priority != nil {
 		observation.Priority = *info.Priority
 	}
-	if info.TargetId != nil {
-		destination := *info.TargetId
-		observation.Destination = &destination
-	}
 	return observation
 }
 
 func frameObservation(frame can.Frame, adapterID, networkID string, direction raw.Direction) raw.Observation {
-	now := time.Now()
+	return frameObservationAt(frame, adapterID, networkID, direction, time.Now())
+}
+
+func frameObservationAt(frame can.Frame, adapterID, networkID string, direction raw.Direction, now time.Time) raw.Observation {
 	return normalizeObservation(raw.Observation{
 		Kind:       raw.KindFrame,
 		Timestamp:  now,
@@ -248,7 +232,7 @@ func (c *Client) Observations() iter.Seq2[Observation, error] {
 		subscription := c.observationHub.subscribe()
 		defer subscription.unsubscribe()
 		for observation := range subscription.ch {
-			if !yield(observation.Clone(), nil) {
+			if !yield(observation, nil) {
 				return
 			}
 		}

@@ -41,27 +41,21 @@ type readPipeline struct {
 	observe         func(raw.Observation)
 }
 
-// newReadPipeline compiles the filter eagerly and wires adapter -> decoder -> output stage.
-// The returned pipeline delivers messages on out. It never closes out; the
-// caller that owns the frame source closes it when the source ends.
+// newReadPipeline reuses the client's filter or compiles one for a standalone
+// reader. The source owner manages the lifetime of the output.
 func newReadPipeline(ctx context.Context, cfg config, emit func(pgn.Message)) (*readPipeline, error) {
 	log := cfg.logger
 	if log == nil {
 		log = slog.Default()
 	}
-	var f *filter
-	if cfg.filterExpr != "" {
-		var err error
-		f, err = compileFilter(cfg.filterExpr)
-		if err != nil {
-			return nil, err
-		}
+	if err := cfg.prepareFilter(); err != nil {
+		return nil, err
 	}
 	p := &readPipeline{
 		ctx:            ctx,
 		log:            log,
 		includeUnknown: cfg.includeUnknown,
-		filter:         f,
+		filter:         cfg.compiledFilter,
 		adapter:        adapter.NewCANAdapter(),
 		decoder:        decoder.New(),
 		passiveTP:      transport.NewPassiveReceiver(),
@@ -75,13 +69,13 @@ func newReadPipeline(ctx context.Context, cfg config, emit func(pgn.Message)) (*
 // HandleFrame is the single entry point for raw CAN frames (pre-filter + assembly + decode).
 func (p *readPipeline) HandleFrame(frame can.Frame) {
 	now := time.Now()
-	p.HandleObservation(normalizeObservation(raw.Observation{
+	p.HandleObservation(raw.Observation{
 		Kind:       raw.KindFrame,
 		Timestamp:  now,
 		ReceivedAt: now,
 		Direction:  raw.DirectionReceived,
 		Frame:      &frame,
-	}))
+	})
 }
 
 // HandleObservation is the source-aware pipeline entry point.
@@ -99,18 +93,17 @@ func (p *readPipeline) HandleObservation(observation raw.Observation) {
 		}
 		packet := decoder.NewPacket(info, observation.Payload)
 		packet.Complete = true
-		p.decoder.Decode(*packet)
+		p.decoder.Decode(packet)
 		return
 	}
 	if observation.Kind != raw.KindFrame || observation.Frame == nil {
 		return
 	}
-	frame := *observation.Frame
 	info := messageInfoForObservation(observation)
 	// A live Client owns active ISO transport separately. Standalone readers
 	// assemble before filtering so filters can name the transported PGN.
 	if !p.managedEpoch {
-		assembledInfo, payload, err := p.passiveTP.Handle(frame, info)
+		assembledInfo, payload, err := p.passiveTP.Handle(*observation.Frame, info)
 		if err != nil {
 			p.log.Warn("discarding passive ISO transport", "error", err)
 		}
@@ -123,11 +116,10 @@ func (p *readPipeline) HandleObservation(observation raw.Observation) {
 			return
 		}
 	}
-	p.adapter.HandleMessageWithInfo(&frame, info)
+	p.adapter.HandleMessageWithInfo(observation.Frame, info)
 }
 
-// Decode implements adapter.PacketHandler. It exposes the assembled owned
-// payload before typed decoding, then delegates to the decoder.
+// Decode exposes the assembled payload before typed decoding.
 func (p *readPipeline) Decode(packet decoder.Packet) {
 	if p.observe != nil {
 		p.observe(observationFromPacket(raw.KindMessage, packet, ""))
@@ -135,6 +127,8 @@ func (p *readPipeline) Decode(packet decoder.Packet) {
 	p.decoder.Decode(packet)
 }
 
+// The sink borrows the observation for the duration of the call. The live
+// hub and system router each clone at their subscriber boundary.
 func (p *readPipeline) setObservationOutput(observe func(raw.Observation)) {
 	p.observe = observe
 }
@@ -166,7 +160,7 @@ func (p *readPipeline) decodeAssembled(info pgn.MessageInfo, data []byte) {
 	}
 	packet := decoder.NewPacket(info, data)
 	packet.Complete = true
-	p.Decode(*packet)
+	p.Decode(packet)
 }
 
 // resetEpoch enables Client-owned lifecycle ordering and discards partial fast
@@ -200,25 +194,18 @@ func (p *readPipeline) HandleStruct(msg pgn.Message) {
 	if msg == nil {
 		return
 	}
-	if u, ok := msg.(*pgn.UnknownPGN); ok && !p.includeUnknown {
+	if u, ok := msg.(*pgn.UnknownPGN); ok {
 		if p.observe != nil {
-			packet := decoder.Packet{Info: u.Info, Data: append([]byte(nil), u.Data...)}
 			reason := "unknown PGN"
 			if u.Reason != nil {
 				reason = u.Reason.Error()
 			}
-			p.observe(observationFromPacket(raw.KindDecodeError, packet, reason))
+			p.observe(observationFromPacket(raw.KindDecodeError, decoder.Packet{Info: u.Info, Data: u.Data}, reason))
 		}
-		p.log.Debug("dropping unknown PGN", "pgn", u.Info.PGN, "reason", u.Reason)
-		return
-	}
-	if u, ok := msg.(*pgn.UnknownPGN); ok && p.observe != nil {
-		packet := decoder.Packet{Info: u.Info, Data: append([]byte(nil), u.Data...)}
-		reason := "unknown PGN"
-		if u.Reason != nil {
-			reason = u.Reason.Error()
+		if !p.includeUnknown {
+			p.log.Debug("dropping unknown PGN", "pgn", u.Info.PGN, "reason", u.Reason)
+			return
 		}
-		p.observe(observationFromPacket(raw.KindDecodeError, packet, reason))
 	}
 	if p.filter != nil && p.filter.hasPost {
 		carrier, ok := msg.(infoCarrier)

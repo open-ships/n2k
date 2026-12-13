@@ -52,8 +52,11 @@ func DecodePayload(info MessageInfo, payload []byte) (PGN, error) {
 			continue
 		}
 		msg := structTypeRegistry[variant.Id]()
-		msg.SetMessageInfo(info)
-		if err := decodeSelectedFields(msg, payload); err != nil {
+		plan, err := codecPlanForMessage(msg)
+		if err == nil {
+			err = decodeFresh(msg, plan, info, payload)
+		}
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}

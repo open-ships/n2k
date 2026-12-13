@@ -1,12 +1,11 @@
 module github.com/open-ships/n2k
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/brutella/can v0.0.2
 	github.com/creack/pty v1.1.24
 	github.com/google/cel-go v0.30.0
-	github.com/pkg/errors v0.9.1
 	github.com/stretchr/testify v1.9.0
 	go.bug.st/serial v1.6.2
 	golang.org/x/sys v0.44.0

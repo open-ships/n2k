@@ -12,7 +12,7 @@ import (
 const maxPassiveSessions = 512
 
 type passiveKey struct {
-	network             string
+	adapter, network    string
 	connection, claim   uint64
 	source, destination uint8
 }
@@ -47,14 +47,13 @@ func (r *PassiveReceiver) Handle(frame can.Frame, info pgn.MessageInfo) (pgn.Mes
 	if id.PGN != PGNCM && id.PGN != PGNDT {
 		return empty, nil, nil
 	}
-	network := info.NetworkID
-	if network == "" {
-		network = info.AdapterID
+	key := passiveKey{
+		adapter: info.AdapterID, network: info.NetworkID, connection: info.ConnectionEpoch, claim: info.ClaimEpoch,
+		source: id.Source, destination: id.Destination,
 	}
-	key := passiveKey{network, info.ConnectionEpoch, info.ClaimEpoch, id.Source, id.Destination}
 	now := r.now()
 	for k, session := range r.sessions {
-		captureExpired := k.network == key.network && k.connection == key.connection && k.claim == key.claim &&
+		captureExpired := k.adapter == key.adapter && k.network == key.network && k.connection == key.connection && k.claim == key.claim &&
 			!info.Timestamp.IsZero() && !session.timestamp.IsZero() &&
 			(info.Timestamp.Sub(session.timestamp) > CTSTimeout || info.Timestamp.Sub(session.info.Timestamp) > DefaultTransferTimeout)
 		if now.Sub(session.updated) > CTSTimeout || now.Sub(session.started) > DefaultTransferTimeout || captureExpired {

@@ -98,3 +98,54 @@ func TestMessageHubBacklogOwnsPublisherData(t *testing.T) {
 	owned := (<-sub.ch).(*pgn.UnknownPGN)
 	assert.Equal(t, []byte{1, 2, 3}, owned.Data)
 }
+
+func TestHubBacklogWrapsAndTransfersOwnership(t *testing.T) {
+	clones := 0
+	h := newHub(3, ErrReceiveOverflow, func(n int) (int, error) { clones++; return n, nil })
+	for i := range 11 {
+		h.publish(i)
+	}
+	first := h.subscribe()
+	require.Len(t, first.ch, 3)
+	for _, want := range []int{8, 9, 10} {
+		require.Equal(t, want, <-first.ch)
+	}
+	require.ErrorIs(t, first.terminalError(), ErrReceiveOverflow)
+	first.unsubscribe()
+	require.Equal(t, 11, clones)
+	a, b := h.subscribe(), h.subscribe()
+	require.Empty(t, a.ch)
+	require.Empty(t, b.ch)
+	h.publish(11)
+	require.Equal(t, 13, clones)
+	require.Equal(t, 11, <-a.ch)
+	require.Equal(t, 11, <-b.ch)
+	a.unsubscribe()
+	b.unsubscribe()
+	h.publish(12)
+	late := h.subscribe()
+	require.Equal(t, 12, <-late.ch)
+	require.NoError(t, late.terminalError())
+	late.unsubscribe()
+}
+
+func TestMessageHubCloneErrorClosesSubscribers(t *testing.T) {
+	h := newMessageHub(2)
+	sub := h.subscribe()
+	h.publish(nil)
+	h.publish(nonPGNMessage{})
+	require.ErrorContains(t, sub.terminalError(), "Clone")
+	require.ErrorIs(t, h.subscribe().terminalError(), sub.terminalError())
+	sub.unsubscribe()
+}
+
+func TestDiagnosticsReportLostStartupEvents(t *testing.T) {
+	h := newActisenseDiagnosticHub(2)
+	for range 3 {
+		h.publish(ActisenseDiagnostic{})
+	}
+	sub := h.subscribe()
+	require.Len(t, sub.ch, 2)
+	require.ErrorIs(t, sub.terminalError(), ErrObservationOverflow)
+	sub.unsubscribe()
+}

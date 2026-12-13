@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-ships/n2k/pgn"
@@ -306,4 +307,75 @@ func TestBroadcast_RequiredResponseCannotCrossEpoch(t *testing.T) {
 	stop()
 	require.Empty(t, framesWithPGN(bus.getWritten(), 127250))
 	require.NoError(t, c.Err())
+}
+
+func TestBroadcastProviderFollowsReadyEpoch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, bus, _ := newCitizenClient(t)
+		started := make(chan context.Context, 1)
+		var calls atomic.Int32
+		stop, err := c.BroadcastPGN(127250, time.Second, func(ctx context.Context) pgn.Message {
+			if calls.Add(1) == 1 {
+				started <- ctx
+				<-ctx.Done()
+				return &pgn.VesselHeading{Heading: new(uint64(111))}
+			}
+			return &pgn.VesselHeading{Heading: new(uint64(222))}
+		})
+		require.NoError(t, err)
+		defer stop()
+		initial := <-started
+		c.handleConnectionChange(false, 1)
+		synctest.Wait()
+		require.ErrorIs(t, context.Cause(initial), ErrEpochChanged)
+		time.Sleep(4 * time.Second)
+		require.Equal(t, int32(1), calls.Load())
+		require.Empty(t, framesWithPGN(bus.getWritten(), 127250))
+		c.handleConnectionChange(true, 2)
+		synctest.Wait()
+		require.Equal(t, int32(1), calls.Load())
+		time.Sleep(addressContentionWindow)
+		synctest.Wait()
+		require.Equal(t, int32(2), calls.Load())
+		frames := framesWithPGN(bus.getWritten(), 127250)
+		require.Len(t, frames, 1)
+		require.Equal(t, byte(222), frames[0].Data[1])
+	})
+}
+
+func TestBroadcastDropsResultFromOldClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, bus, _ := newCitizenClient(t)
+		started := make(chan context.Context, 1)
+		release := make(chan struct{})
+		var calls atomic.Int32
+		stop, err := c.Broadcast(time.Hour, func(ctx context.Context) pgn.Message {
+			if calls.Add(1) == 1 {
+				started <- ctx
+				<-ctx.Done()
+				// Model a provider finishing cleanup after the replacement claim.
+				<-release
+				return &pgn.VesselHeading{Heading: new(uint64(111))}
+			}
+			return &pgn.VesselHeading{Heading: new(uint64(222))}
+		})
+		require.NoError(t, err)
+		defer stop()
+		var once sync.Once
+		finish := func() { once.Do(func() { close(release) }) }
+		defer finish()
+		previous := <-started
+		deliverFrames(c, transportReceiveFrames(pgnISOCommandedAddress, 0x33, 255, commandedAddressPayload(c.deviceName, 42), true))
+		synctest.Wait()
+		require.ErrorIs(t, context.Cause(previous), ErrEpochChanged)
+		time.Sleep(addressContentionWindow)
+		synctest.Wait()
+		require.True(t, c.Status().Ready)
+		finish()
+		synctest.Wait()
+		frames := framesWithPGN(bus.getWritten(), 127250)
+		require.Len(t, frames, 1)
+		require.Equal(t, byte(42), byte(frames[0].ID))
+		require.Equal(t, byte(222), frames[0].Data[1])
+	})
 }

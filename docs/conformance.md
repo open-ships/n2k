@@ -56,6 +56,19 @@ compiled test names, not source-text searching. `cmd/conformance` then consumes
 Hardware and soak entries are explicitly `not-run` in this command; ordinary
 unit test success cannot turn either into a pass.
 
+### Performance measurements
+
+Run `just bench` for allocation and timing measurements on replay, decoding,
+assembly, fan-out, backlogs and writes. The pipeline benchmark parses
+`testdata/sample.log` before timing and reports frames and messages per pass.
+For comparisons, use the same Go release and machine for both revisions.
+To repeat the suite, run
+`GOMAXPROCS=2 go test -p 1 -run '^$' -bench . -benchmem -count=6 . ./pgn ./internal/adapter`.
+
+`just benchmark-size` reports the byte size of a stripped Linux/amd64 reader
+built from `testdata/size` with CGO disabled. It removes the temporary binary
+after measurement.
+
 ### Sustained reliability
 
 ```sh
@@ -74,7 +87,7 @@ so they do not overwrite one another's evidence.
 
 CI runs a short smoke; the scheduled reliability workflow runs the required
 gates, a one-hour software soak, race detection, and longer fuzz campaigns.
-`just fuzz-smoke` runs each of the five harnesses with a 10,000-execution budget
+`just fuzz-smoke` runs each of the seven harnesses with a 10,000-execution budget
 and a two-minute hard timeout. Count-based completion avoids the timed fuzz
 coordinator's reported [cancellation race](https://github.com/golang/go/issues/75804).
 All failures still fail CI, and any failing input corpus is uploaded for replay.

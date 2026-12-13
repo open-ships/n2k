@@ -15,6 +15,8 @@
 package adapter
 
 import (
+	"bytes"
+
 	"github.com/brutella/can"
 
 	"github.com/open-ships/n2k/internal/decoder"
@@ -89,45 +91,19 @@ func (c *CANAdapter) HandleMessageWithInfo(f *can.Frame, pInfo pgn.MessageInfo) 
 		return
 	}
 
-	// Create a Packet and look up candidate metadata.
-	// Own the bytes beyond this call. Many CAN drivers reuse a frame buffer;
-	// fast-packet state and downstream handlers must not observe later writes
-	// through an alias to that buffer.
-	data := append([]byte(nil), f.Data[:f.Length]...)
-	packet := decoder.NewPacket(pInfo, data)
-
-	// Reference: https://endige.com/2050/nmea-2000-pgns-deciphered/
-
-	// If the packet already has parse errors (e.g., PGN not found in metadata),
-	// forward it immediately -- it will become an UnknownPGN downstream.
-	if len(packet.ParseErrors) > 0 {
-		c.packetReady(packet)
-		return
-	}
-
+	packet := decoder.NewPacket(pInfo, f.Data[:f.Length])
 	if packet.Fast {
-		// Fast-packet PGN: pass to MultiBuilder for multi-frame assembly.
-		// The MultiBuilder tracks in-progress sequences and sets packet.Complete = true
-		// when all frames have arrived.
-		c.multi.Add(packet)
+		c.multi.Add(&packet)
+		if !packet.Complete {
+			return
+		}
 	} else {
-		// Single-frame PGN: all data fits in one CAN frame, so it's immediately complete.
-		packet.Complete = true
+		// Drivers may reuse their frame buffers immediately after this call.
+		// Fast packets already own the bytes copied into their assembly buffer.
+		packet.Data = bytes.Clone(packet.Data)
+		packet.Complete = len(packet.ParseErrors) == 0
 	}
-
-	if packet.Complete {
-		c.packetReady(packet)
-	}
-}
-
-// packetReady is an internal helper that forwards a complete packet to the registered
-// PacketHandler. It safely handles the case where no handler has been set (nil check)
-// to avoid panics during testing or initial setup.
-//
-// Parameters:
-//   - packet: The complete Packet to forward (passed by value via dereference).
-func (c *CANAdapter) packetReady(packet *decoder.Packet) {
 	if c.handler != nil {
-		c.handler.Decode(*packet)
+		c.handler.Decode(packet)
 	}
 }

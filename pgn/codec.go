@@ -126,6 +126,8 @@ type planField struct {
 	// dynLenOrder is the order of the preceding DYNAMIC_FIELD_LENGTH field
 	// holding this binary field's width in bytes, or 0.
 	dynLenOrder int
+	// dynLenOverhead counts record header bytes already consumed before the value.
+	dynLenOverhead uint64
 	// commandedParameter resolves a group-function value from the commanded
 	// PGN's field immediately preceding this value. trailingBinary consumes a
 	// final opaque field whose extent is fixed by the payload boundary.
@@ -147,8 +149,7 @@ type planGroup struct {
 	// countOrder is the order of the enclosing field that carries the group
 	// count, or 0 when the group repeats until the payload is exhausted.
 	countOrder int
-	// steps follow wire order within one element, including any nested set.
-	steps []planStep
+	recordPlan
 }
 
 // planStep is one decode/encode step: exactly one of field or group is set.
@@ -159,8 +160,35 @@ type planStep struct {
 
 // codecPlan is the compiled decode/encode program for one PGN struct type.
 type codecPlan struct {
-	info  *PgnInfo
-	steps []planStep
+	info *PgnInfo
+	recordPlan
+}
+
+// A fixed record needs no per-message maps. Resolve dependencies once when
+// compiling each message and repeating set, including nested records.
+type recordPlan struct {
+	steps          []planStep
+	needsRaw       bool
+	needsOverrides bool
+}
+
+func planRecord(steps []planStep) recordPlan {
+	plan := recordPlan{steps: steps}
+	for _, step := range steps {
+		if group := step.group; group != nil {
+			plan.needsOverrides = plan.needsOverrides || group.countOrder != 0
+			plan.needsRaw = plan.needsRaw || group.needsRaw
+			continue
+		}
+		f := step.field
+		if f.refOrder != 0 || f.dynLenOrder != 0 {
+			plan.needsOverrides = true
+		}
+		if f.condition != conditionAlways || f.commandedParameter || f.trailingZeroIsDigitField != nil {
+			plan.needsRaw = true
+		}
+	}
+	return plan
 }
 
 // codecPlanCache maps reflect struct types to compiled plans. Plans are
@@ -172,7 +200,7 @@ var codecPlanCache sync.Map // reflect.Type -> *codecPlan
 // dispatch can try the next candidate), reads numeric fields with null-sentinel
 // detection, expands repeating field sets into slice fields, and resolves
 // variable-length binary fields via their length-field references.
-func decodeFields(m PGN, payload []uint8) (err error) {
+func decodeFields(m PGN, payload []uint8) error {
 	if len(payload) > maxPayloadBytes {
 		return errPayloadTooLarge
 	}
@@ -186,56 +214,46 @@ func decodeFields(m PGN, payload []uint8) (err error) {
 		}
 		return err
 	}
-	return decodeSelectedFields(m, payload)
-}
-
-func decodeSelectedFields(m PGN, payload []byte) (err error) {
-	// Decode into fresh state, committing only on success. Optional fields and
-	// repeating groups absent from this payload must never retain old values.
-	original := reflect.ValueOf(m)
-	if !original.IsValid() || original.Kind() != reflect.Pointer || original.IsNil() || original.Elem().Kind() != reflect.Struct {
-		return fmt.Errorf("PGN message must be a non-nil struct pointer, got %T", m)
-	}
-	fresh := reflect.New(original.Elem().Type())
-	info := m.MessageInfo().Clone()
-	m = fresh.Interface().(PGN)
-	// Retain wire bytes in the tentative decode so successful messages can
-	// replay reserved content without publishing partially updated state.
-	info.rawPayload = append([]uint8(nil), payload...)
-	info.rawCanonical = nil
-	info.DecodeIssues = nil
-	m.SetMessageInfo(info)
-	defer func() {
-		if errors.Is(err, ErrUnsupportedField) {
-			partialInfo := m.MessageInfo()
-			partialInfo.DecodeIssues = append(partialInfo.DecodeIssues, err.Error())
-			m.SetMessageInfo(partialInfo)
-			err = nil
-		}
-		if err != nil {
-			return
-		}
-		canonical, encodeErr := encodeCurrentFieldsMode(m, false)
-		if encodeErr == nil {
-			decodedInfo := m.MessageInfo()
-			decodedInfo.rawCanonical = append([]uint8{}, canonical...)
-			m.SetMessageInfo(decodedInfo)
-		}
-		original.Elem().Set(fresh.Elem())
-	}()
-
-	plan, err := codecPlanForMessage(m)
-	if err != nil {
+	// An existing receiver must remain unchanged on failure. Absent fields
+	// in the new payload must not retain any previous values.
+	original := reflect.ValueOf(m).Elem()
+	fresh := reflect.New(original.Type())
+	if err := decodeFresh(fresh.Interface().(PGN), plan, m.MessageInfo(), payload); err != nil {
 		return err
 	}
-	info = m.MessageInfo()
-	info.DecodeIssues = append(info.DecodeIssues, plan.info.CodecLimitations...)
+	original.Set(fresh.Elem())
+	return nil
+}
+
+// decodeFresh takes an empty, unpublished message. The variant dispatcher
+// already constructed one, so it can decode directly into that instance.
+func decodeFresh(m PGN, plan *codecPlan, info MessageInfo, payload []byte) error {
+	info.rawPayload = payload
+	info.rawCanonical = nil
+	info.DecodeIssues = plan.info.CodecLimitations
+	info = info.Clone()
 	m.SetMessageInfo(info)
+	err := decodeRecord(m, plan, payload)
+	if errors.Is(err, ErrUnsupportedField) {
+		info.DecodeIssues = append(info.DecodeIssues, err.Error())
+	} else if err != nil {
+		return err
+	}
+	// The writer is finished. Its buffer now belongs to the message.
+	if canonical, err := encodeRecord(m, plan, false); err == nil {
+		info.rawCanonical = canonical
+	}
+	m.SetMessageInfo(info)
+	return nil
+}
+
+func decodeRecord(m PGN, plan *codecPlan, payload []byte) error {
 	target := reflect.ValueOf(m).Elem()
 	stream := NewPgnDataStream(payload)
-	// raws records the raw value of every non-null unsigned numeric field by
-	// order, so later fields can resolve count and length references.
-	raws := make(map[int]uint64)
+	var raws map[int]uint64
+	if plan.needsRaw || plan.needsOverrides {
+		raws = make(map[int]uint64)
+	}
 	steps := plan.steps
 	alarm, isAlarm := m.(*SimnetAlarmMessage)
 	compact := isAlarm && compactAlarmRecord(payload)
@@ -270,6 +288,7 @@ func decodeSelectedFields(m PGN, payload []byte) (err error) {
 	}
 	if compact {
 		alarm.B, alarm.C = new(uint64(payload[4])), new(uint64(payload[5]))
+		var err error
 		alarm.Text, err = stream.readStringWithLengthAndControl()
 		return err
 	}
@@ -310,6 +329,10 @@ func encodeCurrentFieldsMode(m PGN, validate bool) ([]uint8, error) {
 	if err != nil {
 		return nil, err
 	}
+	return encodeRecord(m, plan, validate)
+}
+
+func encodeRecord(m PGN, plan *codecPlan, validate bool) ([]byte, error) {
 	source := reflect.ValueOf(m).Elem()
 	writer := NewPGNDataStreamWriter()
 	writer.canonical = !validate
@@ -318,7 +341,7 @@ func encodeCurrentFieldsMode(m PGN, validate bool) ([]uint8, error) {
 	// Derived fields (group counts, binary length references) override any
 	// user-set value; collect them before writing so a length field that
 	// precedes its data field encodes the derived value.
-	overrides, raws := encodingValues(plan.steps, source, nil)
+	overrides, raws := plan.encodingValues(source, nil)
 
 	steps := plan.steps
 	alarm, isAlarm := m.(*SimnetAlarmMessage)
@@ -422,7 +445,7 @@ func compileCodecPlan(t reflect.Type) (*codecPlan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("PGN struct %s: %w", t.Name(), err)
 	}
-	return &codecPlan{info: info, steps: steps}, nil
+	return &codecPlan{info: info, recordPlan: planRecord(steps)}, nil
 }
 
 type repeatSpec struct {
@@ -458,7 +481,7 @@ func compileSteps(t reflect.Type, info *PgnInfo, orders []int, sets [2]repeatSpe
 			if err != nil {
 				return nil, err
 			}
-			group = &planGroup{sliceIndex: slices[g], elemType: slice.Elem(), steps: members}
+			group = &planGroup{sliceIndex: slices[g], elemType: slice.Elem(), recordPlan: planRecord(members)}
 			if spec.count != nil {
 				group.countOrder = *spec.count
 			}
@@ -550,6 +573,7 @@ func compileCodecField(info *PgnInfo, order int, indexByOrder map[int]int, lastD
 			}
 		} else if desc.SourceType == "DYNAMIC_FIELD_VALUE" && *lastDynLen != 0 {
 			field.dynLenOrder = *lastDynLen
+			field.dynLenOverhead = uint64(info.Fields[*lastDynLen].DynamicFieldLengthOverhead)
 			*lastDynLen = 0
 		}
 	case "FLOAT":
@@ -574,9 +598,6 @@ func compileCodecField(info *PgnInfo, order int, indexByOrder map[int]int, lastD
 		}
 	}
 	if desc.SourceType == "DYNAMIC_FIELD_LENGTH" {
-		// Record formats whose length includes a header absent from the schema
-		// are explicitly marked partial by codecSupport; the raw bytes remain
-		// available for unchanged forwarding.
 		*lastDynLen = order
 	}
 	if desc.GolangType != "" {
@@ -698,45 +719,30 @@ func decodeField(stream *PGNDataStream, field *planField, target reflect.Value, 
 		}
 		target.Field(field.fieldIndex).SetString(value)
 	case fieldKindBinary:
-		bits := binaryFieldBits(field, raws, stream)
-		if field.commandedParameter {
-			var err error
-			bits, err = commandedParameterBits(raws, field.order)
-			if err != nil {
-				return err
-			}
+		bits, err := binaryFieldBits(field, raws, stream)
+		if err != nil {
+			return err
 		}
 		value, err := stream.readBinaryData(bits)
 		if err != nil {
 			return err
 		}
 		target.Field(field.fieldIndex).SetBytes(value)
-	case fieldKindMatch, fieldKindLookup, fieldKindRawNumber:
+	case fieldKindMatch, fieldKindLookup, fieldKindRawNumber, fieldKindNullableNumber:
 		raw, err := stream.getNumberRaw(field.bitLength)
 		if err != nil {
 			return err
 		}
-		raws[field.order] = raw
-		setRawNumber(target.Field(field.fieldIndex), raw, field)
-	case fieldKindNullableNumber:
-		if field.twosComplement() {
-			value, err := stream.getSignedNullableNumber(field.bitLength)
-			if err != nil {
-				return err
-			}
-			setOptional(target.Field(field.fieldIndex), value)
+		// Test the raw sentinel before allocating the final typed pointer.
+		dest := target.Field(field.fieldIndex)
+		if field.kind == fieldKindNullableNumber && raw == field.nullValue() {
+			dest.SetZero()
 			return nil
 		}
-		value, err := stream.getUnsignedNullableNumber(field.bitLength)
-		if err != nil {
-			return err
+		if raws != nil {
+			raws[field.order] = raw
 		}
-		if value != nil {
-			raws[field.order] = *value
-			setRawNumber(target.Field(field.fieldIndex), *value, field)
-		} else {
-			target.Field(field.fieldIndex).SetZero()
-		}
+		setRawNumber(dest, raw, field)
 	}
 	return nil
 }
@@ -762,7 +768,12 @@ func decodeGroup(stream *PGNDataStream, group *planGroup, target reflect.Value, 
 			break
 		}
 		element := reflect.New(group.elemType).Elem()
-		elementRaws := maps.Clone(raws)
+		var elementRaws map[int]uint64
+		if group.needsRaw {
+			elementRaws = maps.Clone(raws)
+		} else if group.needsOverrides {
+			elementRaws = make(map[int]uint64)
+		}
 		start := stream.getBitOffset()
 		done := false
 		for j, step := range group.steps {
@@ -788,7 +799,7 @@ func decodeGroup(stream *PGNDataStream, group *planGroup, target reflect.Value, 
 				continue
 			}
 			// At EOF an explicitly empty dynamic value still completes its record.
-			if length, known := elementRaws[field.dynLenOrder]; stream.isEOF() && (!known || length != 0) {
+			if length, known := elementRaws[field.dynLenOrder]; stream.isEOF() && (!known || length > field.dynLenOverhead) {
 				setGroupSlice(sliceField, slice)
 				return true, nil
 			}
@@ -816,9 +827,12 @@ func decodeGroup(stream *PGNDataStream, group *planGroup, target reflect.Value, 
 // binaryFieldBits resolves the width of a binary field at decode time.
 // Variable widths are clamped to the remaining payload, mirroring upstream
 // decoder behavior for truncated or sentinel-valued length fields.
-func binaryFieldBits(field *planField, raws map[int]uint64, stream *PGNDataStream) uint16 {
+func binaryFieldBits(field *planField, raws map[int]uint64, stream *PGNDataStream) (uint16, error) {
+	if field.commandedParameter {
+		return commandedParameterBits(raws, field.order)
+	}
 	if field.refOrder == 0 && field.dynLenOrder == 0 && !field.trailingBinary {
-		return field.bitLength
+		return field.bitLength, nil
 	}
 	remaining := uint64(0)
 	if total := uint32(len(stream.data)) * 8; total > stream.getBitOffset() {
@@ -831,13 +845,15 @@ func binaryFieldBits(field *planField, raws map[int]uint64, stream *PGNDataStrea
 			bits = raw
 		}
 	} else if raw, ok := raws[field.dynLenOrder]; ok {
-		// DYNAMIC_FIELD_LENGTH fields carry the width in bytes.
-		bits = raw * 8
+		if raw < field.dynLenOverhead {
+			return 0, fmt.Errorf("record length %d is smaller than the %d-byte header", raw, field.dynLenOverhead)
+		}
+		bits = (raw - field.dynLenOverhead) * 8
 	}
 	if bits > remaining {
 		bits = remaining
 	}
-	return uint16(bits)
+	return uint16(bits), nil
 }
 
 func commandedParameterBits(raws map[int]uint64, order int) (uint16, error) {
@@ -952,7 +968,19 @@ func encodeField(writer *PGNDataStreamWriter, field *planField, source reflect.V
 // null sentinels for nil values, and Match values for nil match fields.
 func encodeNumericField(writer *PGNDataStreamWriter, field *planField, source reflect.Value, overrides map[int]uint64) {
 	if raw, ok := overrides[field.order]; ok {
-		if err := field.validateUnsigned(raw); !writer.canonical && err != nil {
+		if writer.canonical {
+			// A captured sentinel may leave more bytes than its length field
+			// can represent. Private comparisons must retain the entire derived
+			// length, including bit counts up to maxPayloadBytes * 8.
+			writer.setErr(writer.putNumberRaw(raw, max(field.bitLength, 16)))
+			return
+		}
+		// Real counts and lengths cannot use sentinel codes.
+		if _, sentinel := field.sentinels[int64(raw)]; sentinel {
+			writer.setErr(fmt.Errorf("field %d (%s): derived value %d is a sentinel", field.order, field.name, raw))
+			return
+		}
+		if err := field.validateUnsigned(raw); err != nil {
 			writer.setErr(err)
 			return
 		}
@@ -962,9 +990,11 @@ func encodeNumericField(writer *PGNDataStreamWriter, field *planField, source re
 	if field.signed {
 		value, _ := source.Field(field.fieldIndex).Interface().(*int64)
 		if value != nil {
-			if err := field.validateSigned(*value); !writer.canonical && err != nil {
-				writer.setErr(err)
-				return
+			if !writer.canonical {
+				if err := field.validateSigned(*value); err != nil {
+					writer.setErr(err)
+					return
+				}
 			}
 			if field.twosComplement() {
 				writer.writeInt64(value, field.bitLength)
@@ -986,9 +1016,11 @@ func encodeNumericField(writer *PGNDataStreamWriter, field *planField, source re
 	}
 	value, _ := source.Field(field.fieldIndex).Interface().(*uint64)
 	if value != nil {
-		if err := field.validateUnsigned(*value); !writer.canonical && err != nil {
-			writer.setErr(err)
-			return
+		if !writer.canonical {
+			if err := field.validateUnsigned(*value); err != nil {
+				writer.setErr(err)
+				return
+			}
 		}
 		writer.writeUInt64(value, field.bitLength)
 		return
@@ -1007,7 +1039,7 @@ func encodeGroup(writer *PGNDataStreamWriter, group *planGroup, source reflect.V
 	slice := source.Field(group.sliceIndex)
 	for i := 0; i < slice.Len() && writer.Err() == nil; i++ {
 		element := slice.Index(i)
-		overrides, raws := encodingValues(group.steps, element, parentRaws)
+		overrides, raws := group.encodingValues(element, parentRaws)
 		for _, step := range group.steps {
 			if step.group != nil {
 				encodeGroup(writer, step.group, element, raws)
@@ -1040,20 +1072,26 @@ func encodeGroup(writer *PGNDataStreamWriter, group *planGroup, source reflect.V
 
 // encodingValues derives counts and lengths from the slices in this record.
 // Each invocation has its own overrides so sibling tables can have different counts.
-func encodingValues(steps []planStep, source reflect.Value, parent map[int]uint64) (map[int]uint64, map[int]uint64) {
-	overrides := make(map[int]uint64)
-	for _, step := range steps {
-		if group := step.group; group != nil {
-			if group.countOrder != 0 {
-				overrides[group.countOrder] = uint64(source.Field(group.sliceIndex).Len())
+func (plan recordPlan) encodingValues(source reflect.Value, parent map[int]uint64) (map[int]uint64, map[int]uint64) {
+	var overrides map[int]uint64
+	if plan.needsOverrides {
+		overrides = make(map[int]uint64)
+		for _, step := range plan.steps {
+			if group := step.group; group != nil {
+				if group.countOrder != 0 {
+					overrides[group.countOrder] = uint64(source.Field(group.sliceIndex).Len())
+				}
+				continue
 			}
-			continue
+			addLengthOverride(overrides, step.field, source)
 		}
-		addLengthOverride(overrides, step.field, source)
 	}
-	raws := make(map[int]uint64, len(parent)+len(steps))
+	if !plan.needsRaw {
+		return overrides, nil
+	}
+	raws := make(map[int]uint64, len(parent)+len(plan.steps))
 	maps.Copy(raws, parent)
-	for _, step := range steps {
+	for _, step := range plan.steps {
 		if step.field != nil {
 			collectFieldRaw(raws, step.field, source, overrides)
 		}
@@ -1076,11 +1114,11 @@ func collectFieldRaw(raws map[int]uint64, field *planField, source reflect.Value
 		}
 		return
 	}
-	switch raw := value.Elem().Interface().(type) {
-	case uint64:
-		raws[field.order] = raw
-	case int64:
-		raws[field.order] = uint64(raw)
+	switch v := value.Elem(); v.Kind() {
+	case reflect.Uint64:
+		raws[field.order] = v.Uint()
+	case reflect.Int64:
+		raws[field.order] = uint64(v.Int())
 	}
 }
 
@@ -1099,6 +1137,9 @@ func (field *planField) nullValue() uint64 {
 }
 
 func (field *planField) validateSigned(value int64) error {
+	if field.match != nil && value != int64(*field.match) {
+		return fmt.Errorf("field %d (%s): value %d must match selector %d", field.order, field.name, value, *field.match)
+	}
 	if !field.twosComplement() {
 		if value < 0 {
 			return fmt.Errorf("field %d (%s): negative offset wire value %d", field.order, field.name, value)
@@ -1123,6 +1164,9 @@ func (field *planField) validateSigned(value int64) error {
 }
 
 func (field *planField) validateUnsigned(value uint64) error {
+	if field.match != nil && value != uint64(*field.match) {
+		return fmt.Errorf("field %d (%s): value %d must match selector %d", field.order, field.name, value, *field.match)
+	}
 	if field.bitLength == 0 || field.bitLength > 64 {
 		return fmt.Errorf("field %d (%s): invalid unsigned width %d", field.order, field.name, field.bitLength)
 	}
@@ -1181,6 +1225,6 @@ func addLengthOverride(overrides map[int]uint64, field *planField, source reflec
 		}
 		overrides[field.refOrder] = bits
 	} else if field.dynLenOrder != 0 {
-		overrides[field.dynLenOrder] = length
+		overrides[field.dynLenOrder] = length + field.dynLenOverhead
 	}
 }
