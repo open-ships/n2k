@@ -64,6 +64,7 @@ type Session struct {
 	onDecodeError func(DecodeError)
 	onWireBytes   func(WireDirection, time.Time, []byte)
 	onUnframed    func([]byte)
+	onReadEnd     func()
 	metrics       sessionMetrics
 }
 
@@ -88,6 +89,9 @@ type SessionConfig struct {
 	OnDecodeError func(DecodeError)
 	OnWireBytes   func(WireDirection, time.Time, []byte)
 	OnUnframed    func([]byte)
+	// OnReadEnd runs after the last datagram and before Run cancels writers.
+	// It must not wait for operations on this session.
+	OnReadEnd func()
 }
 
 func NewSession(config SessionConfig) *Session {
@@ -105,6 +109,7 @@ func NewSession(config SessionConfig) *Session {
 		onDecodeError: config.OnDecodeError,
 		onWireBytes:   config.OnWireBytes,
 		onUnframed:    config.OnUnframed,
+		onReadEnd:     config.OnReadEnd,
 	}
 }
 
@@ -136,6 +141,9 @@ func (s *Session) Run(reader io.Reader) error {
 				err = nil
 			} else {
 				s.metrics.transportReadErrors.Add(1)
+			}
+			if s.onReadEnd != nil {
+				s.onReadEnd()
 			}
 			s.finish(err)
 			return err

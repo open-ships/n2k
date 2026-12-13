@@ -1,7 +1,13 @@
 ## Change Log for open-ships/n2k
 
-### v1.13.0 — 2026-12-13 — Smaller readers, faster replay and isolated network sessions
+### v1.13.1 — 2026-12-13 — Smaller readers, faster replay and reliable gateway disconnects
 
+This is the first published version in the 1.13 series. The v1.13.0 build
+stopped before publication when a reconnect test exposed a timing issue.
+
+- An Actisense gateway disconnect now cancels pending remote requests with
+  `ErrActisenseRemoteEpochChanged` even when the connection ends as a write
+  completes. The gateway does not retry the command on the new connection.
 - Static PGN metadata reduces linked binary size and startup allocations.
   Decoding reuses the fresh variant instance, and fixed records skip temporary
   lookup tables. Replay stores compact frame snapshots. Run `just bench` and

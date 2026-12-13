@@ -284,6 +284,13 @@ func (b *actisenseStreamBus) runEpoch(ctx context.Context, connection actisenseC
 		Write: func(writeCtx context.Context, buf []byte) (int, error) {
 			return writeActisenseUnitContext(writeCtx, connection, buf)
 		},
+		OnReadEnd: func() {
+			// Invalidate gateway requests before the session wakes a pending
+			// writer with its generic closed error.
+			if !b.rawCAN {
+				b.clearEpoch(epoch)
+			}
+		},
 		OnDatagram: func(datagram actisense.Datagram, matched bool) {
 			// A record in the same read as the final mode acknowledgement belongs
 			// to the new epoch. Let the handshake publish it before reading on.
@@ -410,6 +417,8 @@ func (b *actisenseStreamBus) runEpoch(ctx context.Context, connection actisenseC
 		readResult = <-readErr
 	}
 	published.Store(false)
+	// Also cover raw CAN and a reader that exited during the handshake.
+	// clearEpoch only notifies once for a published connection.
 	b.clearEpoch(epoch)
 	epoch.session.Close(readResult)
 	b.recordEpochMetrics(epoch.session.Metrics())

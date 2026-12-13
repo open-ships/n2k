@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-ships/n2k/internal/actisense"
@@ -230,12 +231,53 @@ func TestActisenseGatewayRemoteDisconnectCancelsWithoutRetry(t *testing.T) {
 	require.NoError(t, peer.connection.Close())
 	select {
 	case err := <-result:
-		require.True(t, errors.Is(err, ErrActisenseRemoteEpochChanged) || errors.Is(err, actisense.ErrSessionClosed), "%v", err)
+		require.ErrorIs(t, err, ErrActisenseRemoteEpochChanged)
 	case <-time.After(time.Second):
 		t.Fatal("disconnect did not cancel request")
 	}
 	assert.Nil(t, session.Status().GatewaySourceAddress)
 	require.ErrorIs(t, session.SendRaw(context.Background(), []byte{1}), ErrActisenseNotReady)
+}
+
+func TestActisenseGatewayRemoteDisconnectDuringWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host, peer := newCompatibilityPeer(t, ActisenseModeTransferNormal, nil)
+		session := openCompatibilitySession(t, host)
+		remote, err := session.ActisenseRemoteDevice(35)
+		require.NoError(t, err)
+
+		// Pause the command after its bytes reach the peer. The first write
+		// is the Echo challenge that establishes the gateway address.
+		finishWrite := make(chan struct{})
+		writes := 0
+		session.transport.SetWireObserver(func(direction actisense.WireDirection, _ time.Time, _ []byte) {
+			if direction == actisense.WireTransmitted {
+				writes++
+				if writes == 2 {
+					<-finishWrite
+				}
+			}
+		})
+		notify := make(chan struct{})
+		session.transport.SetConnectionObserver(func(connected bool, epoch uint64) {
+			if !connected {
+				<-notify
+			}
+			session.handleConnection(connected, epoch)
+		})
+
+		result := make(chan error, 1)
+		go func() { _, err := remote.GetOperatingMode(t.Context()); result <- err }()
+		synctest.Wait()
+		assert.Equal(t, 2, writes)
+		assert.NoError(t, peer.connection.Close())
+		synctest.Wait()
+		// Let the write return while disconnect notification is still pending.
+		close(finishWrite)
+		synctest.Wait()
+		close(notify)
+		require.ErrorIs(t, <-result, ErrActisenseRemoteEpochChanged)
+	})
 }
 
 func TestActisenseGatewayRemoteReconnectPreservesEachMode(t *testing.T) {
